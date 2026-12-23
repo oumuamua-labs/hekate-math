@@ -60,7 +60,9 @@ fn bench_promote_scalar(c: &mut Criterion) {
     });
 
     group.bench_function("Block128_to_Block256", |b| {
-        b.iter(|| Block256::promote_flat(black_box(val128)))
+        // By reference: a by-value black_box stores a u128 as two
+        // 8-byte halves, and x86 cannot forward them to a 16-byte load.
+        b.iter(|| Block256::promote_flat(*black_box(&val128)))
     });
 
     group.finish();
