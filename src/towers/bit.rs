@@ -16,7 +16,7 @@
 // limitations under the License.
 
 //! GF(2) at one byte per element and per packed lane, its flat
-//! basis equal to the tower basis, and the aarch64 NEON kernels.
+//! basis equal to the tower basis, and the NEON and AVX-512 kernels.
 
 use crate::hardware::lanes_from_bits;
 use crate::{
@@ -300,7 +300,12 @@ impl Add for PackedBit {
             neon::add_packed_bit(self, rhs)
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(avx512)]
+        {
+            x86::add_packed_bit(self, rhs)
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", avx512)))]
         {
             let mut res = [Bit::ZERO; PACKED_WIDTH_BIT];
             for ((out, l), r) in res.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
@@ -347,7 +352,12 @@ impl Mul for PackedBit {
             neon::mul_packed_bit(self, rhs)
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(avx512)]
+        {
+            x86::mul_packed_bit(self, rhs)
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", avx512)))]
         {
             let mut res = [Bit::ZERO; PACKED_WIDTH_BIT];
             for ((out, l), r) in res.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
@@ -494,6 +504,43 @@ mod neon {
             ];
 
             PackedBit(transmute::<[uint8x16_t; 4], [Bit; PACKED_WIDTH_BIT]>(res))
+        }
+    }
+}
+
+#[cfg(avx512)]
+mod x86 {
+    use super::*;
+    use core::arch::x86_64::*;
+    use core::mem::transmute;
+
+    #[inline(always)]
+    pub fn add_packed_bit(lhs: PackedBit, rhs: PackedBit) -> PackedBit {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f;
+        // [Bit; 64] and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let l = transmute::<[Bit; PACKED_WIDTH_BIT], __m512i>(lhs.0);
+            let r = transmute::<[Bit; PACKED_WIDTH_BIT], __m512i>(rhs.0);
+
+            PackedBit(transmute::<__m512i, [Bit; PACKED_WIDTH_BIT]>(
+                _mm512_xor_si512(l, r),
+            ))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_packed_bit(lhs: PackedBit, rhs: PackedBit) -> PackedBit {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f;
+        // [Bit; 64] and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let l = transmute::<[Bit; PACKED_WIDTH_BIT], __m512i>(lhs.0);
+            let r = transmute::<[Bit; PACKED_WIDTH_BIT], __m512i>(rhs.0);
+
+            PackedBit(transmute::<__m512i, [Bit; PACKED_WIDTH_BIT]>(
+                _mm512_and_si512(l, r),
+            ))
         }
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // This file is part of the hekate-math project.
 // Copyright (C) 2026 Andrei Kochergin <andrei@oumuamua.dev>
-// Copyright (C) 2026 Oumuamua Labs <info@oumuamua.dev>. All rights reserved.
+// Copyright (C) 2026 Oumuamua Labs <info@oumuamua.dev>.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -892,10 +892,10 @@ impl_write_promote_byte_tables!(
 );
 
 // ==========================================
-// 8. NIBBLE-DECOMPOSED PROMOTE TABLES (CT NEON)
+// 8. NIBBLE-DECOMPOSED PROMOTE TABLES (CT BATCH)
 // ==========================================
 //
-// For constant-time NEON promotion via vqtbl1q_u8.
+// For the constant-time batch promotes: vqtbl1q_u8, PSHUFB.
 // Split each source element into 4-bit nibbles,
 // look up the contribution of each nibble to each
 // output byte position. GF(2)-linearity guarantees
@@ -1813,21 +1813,36 @@ impl_write_algebra_extras_wide!(
     0x7365_6564_5f72_7331u64
 );
 
-// Gate PMULL on `aes`, not on the arch:
-// without the feature core's vmull_p64 stays out-of-line and
-// spills operands, and a core lacking the extension SIGILLs.
-fn emit_pmull_cfg() {
+// Gate each kernel cfg on its target features, not on the arch:
+// without the feature the `core::arch` intrinsic stays out of
+// line and spills operands, and a CPU without it raises SIGILL.
+fn emit_target_features() {
     println!("cargo::rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
-    println!("cargo::rustc-check-cfg=cfg(pmull)");
 
-    let aarch64 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
-    let aes = env::var("CARGO_CFG_TARGET_FEATURE")
-        .unwrap_or_default()
-        .split(',')
-        .any(|f| f == "aes");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let enabled = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let has = |needed: &[&str]| needed.iter().all(|n| enabled.split(',').any(|f| f == *n));
 
-    if aarch64 && aes {
-        println!("cargo::rustc-cfg=pmull");
+    println!("cargo::rustc-env=HEKATE_MATH_TARGET_FEATURES={enabled}");
+
+    let pmull = arch == "aarch64" && has(&["aes"]);
+    let pclmul = arch == "x86_64" && has(&["pclmulqdq", "sse4.1"]);
+    let avx512 = pclmul && has(&["avx512f", "avx512bw", "avx512vl", "vpclmulqdq", "gfni"]);
+    let clmul = pmull || pclmul;
+
+    let cfgs = [
+        ("pmull", pmull),
+        ("pclmul", pclmul),
+        ("avx512", avx512),
+        ("clmul", clmul),
+    ];
+
+    for (name, on) in cfgs {
+        println!("cargo::rustc-check-cfg=cfg({name})");
+
+        if on {
+            println!("cargo::rustc-cfg={name}");
+        }
     }
 }
 
@@ -1979,13 +1994,13 @@ fn main() {
     write_promote_byte_tables_64_to_128(&mut file, "PROMOTE_64_BYTE", &FLAT_TO_TOWER_64);
 
     // Nibble-decomposed promote tables
-    // for CT NEON promotion to Block128.
+    // for the CT batch promotes to Block128.
     write_nibble_promote_8_to_128(&mut file, "NIBBLE_PROMOTE_8", &FLAT_TO_TOWER_8);
     write_nibble_promote_16_to_128(&mut file, "NIBBLE_PROMOTE_16", &FLAT_TO_TOWER_16);
     write_nibble_promote_32_to_128(&mut file, "NIBBLE_PROMOTE_32", &FLAT_TO_TOWER_32);
     write_nibble_promote_64_to_128(&mut file, "NIBBLE_PROMOTE_64", &FLAT_TO_TOWER_64);
 
-    emit_pmull_cfg();
+    emit_target_features();
 
     println!("cargo::rerun-if-changed=build/main.rs");
     println!("cargo::rerun-if-changed=build/gf_oracle.rs");

@@ -16,7 +16,7 @@
 // limitations under the License.
 
 //! GF(2^256) as `Block128[X] / (X^2 + X + τ)`, its flat form as a pair
-//! of GF(2^128) flat elements, and scalar packed lanes (no SIMD kernel).
+//! of GF(2^128) flat elements, and the x86_64 AVX-512 kernels.
 
 use crate::hardware::lanes_from_bits;
 use crate::{BinaryFieldExtras, Bit, Block8, Block16, Block32, Block64, Block128};
@@ -403,6 +403,7 @@ impl HardwareField for Block256 {
         PackedFlat::from_raw(PackedBlock256([x.into_raw(); PACKED_WIDTH_256]))
     }
 
+    #[cfg(not(avx512))]
     #[inline(always)]
     fn add_hardware(lhs: Flat<Self>, rhs: Flat<Self>) -> Flat<Self> {
         let l = lhs.into_raw();
@@ -420,6 +421,13 @@ impl HardwareField for Block256 {
         Flat::from_raw(Block256([c_lo.into_raw().0, c_hi.into_raw().0]))
     }
 
+    #[cfg(avx512)]
+    #[inline(always)]
+    fn add_hardware(lhs: Flat<Self>, rhs: Flat<Self>) -> Flat<Self> {
+        Flat::from_raw(x86::add_flat_256(lhs.into_raw(), rhs.into_raw()))
+    }
+
+    #[cfg(not(avx512))]
     #[inline(always)]
     fn add_hardware_packed(lhs: PackedFlat<Self>, rhs: PackedFlat<Self>) -> PackedFlat<Self> {
         let lhs = lhs.into_raw().0;
@@ -433,6 +441,13 @@ impl HardwareField for Block256 {
         PackedFlat::from_raw(PackedBlock256(res))
     }
 
+    #[cfg(avx512)]
+    #[inline(always)]
+    fn add_hardware_packed(lhs: PackedFlat<Self>, rhs: PackedFlat<Self>) -> PackedFlat<Self> {
+        PackedFlat::from_raw(x86::add_packed_256(lhs.into_raw(), rhs.into_raw()))
+    }
+
+    #[cfg(not(avx512))]
     #[inline(always)]
     fn mul_hardware(lhs: Flat<Self>, rhs: Flat<Self>) -> Flat<Self> {
         let a_lo = Flat::from_raw(Block128(lhs.into_raw().0[0]));
@@ -457,6 +472,13 @@ impl HardwareField for Block256 {
         Flat::from_raw(Block256([c_lo.into_raw().0, c_hi.into_raw().0]))
     }
 
+    #[cfg(avx512)]
+    #[inline(always)]
+    fn mul_hardware(lhs: Flat<Self>, rhs: Flat<Self>) -> Flat<Self> {
+        Flat::from_raw(x86::mul_flat_256(lhs.into_raw(), rhs.into_raw()))
+    }
+
+    #[cfg(not(avx512))]
     #[inline(always)]
     fn mul_hardware_packed(lhs: PackedFlat<Self>, rhs: PackedFlat<Self>) -> PackedFlat<Self> {
         let lhs = lhs.into_raw().0;
@@ -468,6 +490,12 @@ impl HardwareField for Block256 {
         }
 
         PackedFlat::from_raw(PackedBlock256(res))
+    }
+
+    #[cfg(avx512)]
+    #[inline(always)]
+    fn mul_hardware_packed(lhs: PackedFlat<Self>, rhs: PackedFlat<Self>) -> PackedFlat<Self> {
+        PackedFlat::from_raw(x86::mul_flat_packed_256(lhs.into_raw(), rhs.into_raw()))
     }
 
     #[inline(always)]
@@ -621,9 +649,103 @@ where
     }
 }
 
+// ===========================================
+// 256-BIT SIMD INSTRUCTIONS
+// ===========================================
+
+#[cfg(avx512)]
+mod x86 {
+    use super::*;
+    use crate::x86_64::mul::{mul_flat_128x2, mul_flat_128x4};
+    use core::arch::x86_64::*;
+    use core::mem::transmute;
+
+    #[inline(always)]
+    pub fn add_packed_256(lhs: PackedBlock256, rhs: PackedBlock256) -> PackedBlock256 {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f;
+        // [Block256; 2] and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let l: __m512i = transmute(lhs.0);
+            let r: __m512i = transmute(rhs.0);
+
+            PackedBlock256(transmute::<__m512i, [Block256; 2]>(_mm512_xor_si512(l, r)))
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_flat_256(a: Block256, b: Block256) -> Block256 {
+        // SAFETY:
+        // cfg(avx512) builds enable avx2;
+        // [u128; 2] and __m256i are 32 bytes, every pattern valid.
+        unsafe {
+            let l: __m256i = transmute(a.0);
+            let r: __m256i = transmute(b.0);
+
+            Block256(transmute::<__m256i, [u128; 2]>(_mm256_xor_si256(l, r)))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_flat_256(a: Block256, b: Block256) -> Block256 {
+        // SAFETY:
+        // cfg(avx512) builds enable avx2;
+        // [u128; 2] and __m256i are 32 bytes, every pattern valid.
+        unsafe {
+            let a: __m256i = transmute(a.0);
+            let b: __m256i = transmute(b.0);
+            let tau: __m256i = transmute([TAU_FLAT, 0]);
+
+            let a_sw = _mm256_permute4x64_epi64::<0x4e>(a);
+            let b_sw = _mm256_permute4x64_epi64::<0x4e>(b);
+
+            let v1_v0 = mul_flat_128x2(a_sw, b_sw);
+            let v0_v0 = _mm256_permute4x64_epi64::<0xee>(v1_v0);
+
+            let v1_asum = _mm256_blend_epi32::<0xf0>(v1_v0, _mm256_xor_si256(a, a_sw));
+            let tau_bsum = _mm256_blend_epi32::<0xf0>(tau, _mm256_xor_si256(b, b_sw));
+
+            let v1tau_vsum = mul_flat_128x2(v1_asum, tau_bsum);
+
+            Block256(transmute::<__m256i, [u128; 2]>(_mm256_xor_si256(
+                v0_v0, v1tau_vsum,
+            )))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_flat_packed_256(lhs: PackedBlock256, rhs: PackedBlock256) -> PackedBlock256 {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f;
+        // [Block256; 2] and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let a: __m512i = transmute(lhs.0);
+            let b: __m512i = transmute(rhs.0);
+            let tau: __m512i = transmute([TAU_FLAT, 0, TAU_FLAT, 0]);
+
+            let a_sw = _mm512_permutex_epi64::<0x4e>(a);
+            let b_sw = _mm512_permutex_epi64::<0x4e>(b);
+
+            let v1_v0 = mul_flat_128x4(a_sw, b_sw);
+            let v0_v0 = _mm512_permutex_epi64::<0xee>(v1_v0);
+
+            let v1_asum = _mm512_mask_blend_epi32(0xf0f0, v1_v0, _mm512_xor_si512(a, a_sw));
+            let tau_bsum = _mm512_mask_blend_epi32(0xf0f0, tau, _mm512_xor_si512(b, b_sw));
+
+            let v1tau_vsum = mul_flat_128x4(v1_asum, tau_bsum);
+
+            PackedBlock256(transmute::<__m512i, [Block256; 2]>(_mm512_xor_si512(
+                v0_v0, v1tau_vsum,
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
     use rand::{RngExt, rng};
 
     #[test]

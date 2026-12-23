@@ -15,18 +15,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Binary tower fields GF(2^8) through GF(2^256), each with a
-//! second, polynomial basis for carry-less multiplication hardware.
+//! Binary tower fields GF(2^8) through GF(2^256) for
+//! Sumcheck, GKR-based provers and Binius protocols.
 //!
 //! Every level is a quadratic extension of the one below:
 //! GF(2^(2m)) = GF(2^m)\[X\] / (X^2 + X + τ), τ the lower level's
 //! [`TowerField::EXTENSION_TAU`]. [`Block8`] is the AES field,
 //! GF(2)\[x\] / (x^8 + x^4 + x^3 + x + 1) (FIPS-197 §4.2), and [`Bit`]
-//! is GF(2) inside it. A level stores its `(lo, hi)` pair as one
-//! integer, `Block16(u16)` to `Block128(u128)`; `Block256` holds
-//! `[u128; 2]`.
+//! is GF(2) inside it. An element is a `(lo, hi)` pair of
+//! the level below, stored as one integer, `Block16(u16)`
+//! to `Block128(u128)`; `Block256` holds `[u128; 2]`.
 //!
 //! # Two bases
+//!
+//! The CPU's carry-less multiply computes in a
+//! second basis of each field, the flat basis.
 //!
 //! Tower elements have type `F`. The same field in the flat basis
 //! has type [`Flat<F>`], and the two types never mix in arithmetic.
@@ -57,10 +60,20 @@
 //! for the basis maps, the subfield lifts and GF(2^8) arithmetic;
 //! their memory access depends on the operands, for public data only.
 //!
-//! Flat multiplication from GF(2^32) up uses PMULL on aarch64 with
-//! the `aes` target feature, which `aarch64-unknown-linux-gnu` leaves
-//! off by default (`-C target-feature=+aes`). Other targets take a
-//! software path with the same results.
+//! # Hardware
+//!
+//! The target features of the build pick the flat multiply. Nothing
+//! is dispatched at run time: every kernel inlines into its caller,
+//! which a run-time check would prevent. A multiply without the
+//! features of its instruction (PMULL, PCLMULQDQ, VPCLMULQDQ or
+//! GF2P8MULB) runs in software, with the same results. By default
+//! `x86_64-unknown-linux-gnu` leaves `pclmulqdq` off and
+//! `aarch64-unknown-linux-gnu` leaves `aes` off. The [README][hw]
+//! lists the target features and the build line for each instruction.
+//!
+//! A CPU that lacks a target feature of the build faults or computes
+//! other values. Call [`cpu_supported`] once at start, before other
+//! code of the build, and exit on `false`.
 //!
 //! # Features
 //!
@@ -72,11 +85,10 @@
 //!
 //! # Contents
 //!
-//! [`fft`] holds the additive FFT over the Cantor basis
-//! ([`AdditiveFft`], [`CantorBasis`], [`LdePlan`]) and a systematic
-//! Reed-Solomon encoder ([`ReedSolomon`]). [`BinaryFieldExtras`] adds square,
-//! Frobenius, trace and a root of x^2 + x = c, for Block8 through
-//! Block256.
+//! [`fft`] holds the additive FFT over the Cantor basis ([`AdditiveFft`],
+//! [`CantorBasis`], [`LdePlan`]) and a systematic Reed-Solomon encoder
+//! ([`ReedSolomon`]). [`BinaryFieldExtras`] adds square, Frobenius,
+//! trace and a root of x^2 + x = c, for Block8 through Block256.
 //!
 //! # Examples
 //!
@@ -135,10 +147,11 @@
 //!
 //! # Formal verification
 //!
-//! Tower `mul` and `invert`, the NEON kernels, the constant-time
-//! basis maps and the additive FFT have Verus proofs against a
-//! GF(2^k) model, kept outside the crate build in [`verus/`][verus].
+//! Tower `mul` and `invert`, the NEON, SSE and AVX-512 kernels, the
+//! constant-time basis maps and the additive FFT have Verus proofs against
+//! a GF(2^k) model, kept outside the crate build in [`verus/`][verus].
 //!
+//! [hw]: https://github.com/oumuamua-labs/hekate-math#hardware-support
 //! [verus]: https://github.com/oumuamua-labs/hekate-math/tree/main/verus
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -149,8 +162,11 @@ extern crate alloc;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 mod algebra;
+mod cpu;
 mod field;
 mod towers;
+#[cfg(pclmul)]
+mod x86_64;
 
 mod constants;
 mod hardware;
@@ -159,6 +175,7 @@ mod packable;
 pub mod fft;
 
 pub use algebra::BinaryFieldExtras;
+pub use cpu::cpu_supported;
 pub use fft::{AdditiveFft, CantorBasis, CantorError, FftError, LdePlan, ReedSolomon, RsError};
 pub use field::*;
 pub use hardware::{Flat, FlatPromote, HardwareField};

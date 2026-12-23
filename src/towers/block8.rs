@@ -16,11 +16,11 @@
 // limitations under the License.
 
 //! GF(2^8), the AES field modulo x^8 + x^4 + x^3 + x + 1
-//! in both bases, and the aarch64 NEON kernels.
+//! in both bases, and the aarch64 and x86_64 kernels.
 
 use crate::constants::FLAT_TO_TOWER_BIT_MASKS_8;
 use crate::hardware::lanes_from_bits;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", pclmul))]
 use crate::packable::scatter_lanes;
 use crate::towers::bit::Bit;
 use crate::{
@@ -221,7 +221,12 @@ impl Mul for Block8 {
                 neon::mul_8(self, rhs)
             }
 
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(pclmul)]
+            {
+                x86::mul_8(self, rhs)
+            }
+
+            #[cfg(not(any(target_arch = "aarch64", pclmul)))]
             {
                 let mut a = self.0;
                 let mut b = rhs.0;
@@ -381,7 +386,7 @@ impl PackableField for Block8 {
         output[..PACKED_WIDTH_8].copy_from_slice(&packed.0);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", pclmul))]
     #[inline(always)]
     fn unpack_transposed(packed: &[Self::Packed], output: &mut [Self], lane_stride: usize) {
         assert!(
@@ -392,7 +397,11 @@ impl PackableField for Block8 {
         let (tiles, rest) = packed.as_chunks::<PACKED_WIDTH_8>();
 
         for (k, tile) in tiles.iter().enumerate() {
+            #[cfg(target_arch = "aarch64")]
             neon::store_transposed_8(tile, &mut output[k * PACKED_WIDTH_8..], lane_stride);
+
+            #[cfg(pclmul)]
+            x86::store_transposed_8(tile, &mut output[k * PACKED_WIDTH_8..], lane_stride);
         }
 
         scatter_lanes::<Self, PACKED_WIDTH_8>(
@@ -511,6 +520,7 @@ impl HardwareField for Block8 {
     #[inline(always)]
     fn from_hardware(value: Flat<Self>) -> Self {
         let value = value.into_raw();
+
         #[cfg(feature = "table-math")]
         {
             apply_matrix_8(value, &constants::FLAT_TO_TOWER_8)
@@ -541,6 +551,7 @@ impl HardwareField for Block8 {
     fn add_hardware_packed(lhs: PackedFlat<Self>, rhs: PackedFlat<Self>) -> PackedFlat<Self> {
         let lhs = lhs.into_raw();
         let rhs = rhs.into_raw();
+
         #[cfg(target_arch = "aarch64")]
         {
             PackedFlat::from_raw(neon::add_packed_8(lhs, rhs))
@@ -556,12 +567,18 @@ impl HardwareField for Block8 {
     fn mul_hardware(lhs: Flat<Self>, rhs: Flat<Self>) -> Flat<Self> {
         let lhs = lhs.into_raw();
         let rhs = rhs.into_raw();
+
         #[cfg(target_arch = "aarch64")]
         {
             Flat::from_raw(neon::mul_8(lhs, rhs))
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(pclmul)]
+        {
+            Flat::from_raw(x86::mul_8(lhs, rhs))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", pclmul)))]
         {
             let a_tower = Self::from_hardware(Flat::from_raw(lhs));
             let b_tower = Self::from_hardware(Flat::from_raw(rhs));
@@ -580,7 +597,12 @@ impl HardwareField for Block8 {
             PackedFlat::from_raw(neon::mul_flat_packed_8(lhs, rhs))
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(pclmul)]
+        {
+            PackedFlat::from_raw(x86::mul_flat_packed_8(lhs, rhs))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", pclmul)))]
         {
             let mut l = [Self::ZERO; <Self as PackableField>::WIDTH];
             let mut r = [Self::ZERO; <Self as PackableField>::WIDTH];
@@ -1006,6 +1028,151 @@ mod neon {
             let res = vcombine_u8(final_lo, final_hi);
 
             PackedBlock8(transmute::<uint8x16_t, [Block8; 16]>(res))
+        }
+    }
+}
+
+#[cfg(pclmul)]
+mod x86 {
+    use super::*;
+    use crate::x86_64::transpose::transpose_16x16;
+    use core::arch::x86_64::*;
+    use core::mem::transmute;
+
+    const _: () = assert!(
+        constants::POLY_8 == 0x1b,
+        "reduction tables and verus twins hardcode R = 0x1b"
+    );
+
+    #[inline(always)]
+    pub fn store_transposed_8(
+        tile: &[PackedBlock8; PACKED_WIDTH_8],
+        output: &mut [Block8],
+        lane_stride: usize,
+    ) {
+        // SAFETY:
+        // PackedBlock8 is repr(C) over [Block8; 16] and Block8 repr(transparent)
+        // over u8: both transmutes reinterpret 16-byte values, every pattern valid.
+        unsafe {
+            let rows: [__m128i; PACKED_WIDTH_8] = transmute(*tile);
+            let lanes = transpose_16x16(&rows);
+
+            for (c, lane) in lanes.iter().enumerate() {
+                let at = c * lane_stride;
+                output[at..at + PACKED_WIDTH_8]
+                    .copy_from_slice(&transmute::<__m128i, [Block8; PACKED_WIDTH_8]>(*lane));
+            }
+        }
+    }
+
+    #[cfg(not(avx512))]
+    #[inline(always)]
+    pub fn mul_8(a: Block8, b: Block8) -> Block8 {
+        // SAFETY:
+        // cfg(pclmul) builds enable pclmulqdq and sse4.1.
+        unsafe {
+            let rv = _mm_cvtsi32_si128(constants::POLY_8 as i32);
+
+            let prod = _mm_clmulepi64_si128::<0x00>(
+                _mm_cvtsi32_si128(a.0 as i32),
+                _mm_cvtsi32_si128(b.0 as i32),
+            );
+            let c = _mm_xor_si128(_mm_srli_epi64::<13>(prod), _mm_srli_epi64::<12>(prod));
+            let t = _mm_xor_si128(_mm_srli_epi64::<8>(prod), c);
+            let red = _mm_clmulepi64_si128::<0x00>(t, rv);
+
+            let res = _mm_xor_si128(prod, red);
+
+            Block8(_mm_cvtsi128_si32(res) as u8)
+        }
+    }
+
+    #[cfg(avx512)]
+    #[inline(always)]
+    pub fn mul_8(a: Block8, b: Block8) -> Block8 {
+        // SAFETY:
+        // cfg(avx512) builds enable gfni.
+        unsafe {
+            let prod =
+                _mm_gf2p8mul_epi8(_mm_cvtsi32_si128(a.0 as i32), _mm_cvtsi32_si128(b.0 as i32));
+
+            Block8(_mm_cvtsi128_si32(prod) as u8)
+        }
+    }
+
+    #[cfg(not(avx512))]
+    #[inline(always)]
+    pub fn mul_flat_packed_8(lhs: PackedBlock8, rhs: PackedBlock8) -> PackedBlock8 {
+        // SAFETY:
+        // cfg(pclmul) builds enable pclmulqdq and sse4.1;
+        // [Block8; 16], [u8; 16], u128 and __m128i are 16 bytes, every pattern valid.
+        unsafe {
+            let a: __m128i = transmute(lhs.0);
+            let b: __m128i = transmute(rhs.0);
+
+            let m046: __m128i = transmute(0x00ff_00ff_0000_00ff_00ff_00ff_0000_00ff_u128);
+            let m137: __m128i = transmute(0xff00_0000_ff00_ff00_ff00_0000_ff00_ff00_u128);
+            let m25: __m128i = transmute(0x0000_ff00_00ff_0000_0000_ff00_00ff_0000_u128);
+            let m_lo: __m128i = transmute(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff_u128);
+            let m_nib: __m128i = transmute(0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128);
+
+            let tbl_lo = transmute::<[u8; 16], __m128i>([
+                0x00, 0x1b, 0x36, 0x2d, 0x6c, 0x77, 0x5a, 0x41, 0xd8, 0xc3, 0xee, 0xf5, 0xb4, 0xaf,
+                0x82, 0x99,
+            ]);
+            let tbl_hi = transmute::<[u8; 16], __m128i>([
+                0x00, 0xab, 0x4d, 0xe6, 0x9a, 0x31, 0xd7, 0x7c, 0x2f, 0x84, 0x62, 0xc9, 0xb5, 0x1e,
+                0xf8, 0x53,
+            ]);
+
+            let a046 = _mm_and_si128(a, m046);
+            let b046 = _mm_and_si128(b, m046);
+            let a137 = _mm_and_si128(a, m137);
+            let b137 = _mm_and_si128(b, m137);
+            let a25 = _mm_and_si128(a, m25);
+            let b25 = _mm_and_si128(b, m25);
+
+            let z_lo = _mm_blend_epi16::<0x24>(
+                _mm_blend_epi16::<0x8a>(
+                    _mm_clmulepi64_si128::<0x00>(a046, b046),
+                    _mm_clmulepi64_si128::<0x00>(a137, b137),
+                ),
+                _mm_clmulepi64_si128::<0x00>(a25, b25),
+            );
+            let z_hi = _mm_blend_epi16::<0x24>(
+                _mm_blend_epi16::<0x8a>(
+                    _mm_clmulepi64_si128::<0x11>(a046, b046),
+                    _mm_clmulepi64_si128::<0x11>(a137, b137),
+                ),
+                _mm_clmulepi64_si128::<0x11>(a25, b25),
+            );
+
+            let l = _mm_packus_epi16(_mm_and_si128(z_lo, m_lo), _mm_and_si128(z_hi, m_lo));
+            let h = _mm_packus_epi16(_mm_srli_epi16::<8>(z_lo), _mm_srli_epi16::<8>(z_hi));
+
+            let h_hi = _mm_and_si128(_mm_srli_epi16::<4>(h), m_nib);
+
+            // PSHUFB indexes by bits 3:0 and zeroes on bit 7:
+            // a carry byte is below 0x80.
+            let r = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, h), _mm_shuffle_epi8(tbl_hi, h_hi));
+
+            let res = _mm_xor_si128(l, r);
+
+            PackedBlock8(transmute::<__m128i, [Block8; 16]>(res))
+        }
+    }
+
+    #[cfg(avx512)]
+    #[inline(always)]
+    pub fn mul_flat_packed_8(lhs: PackedBlock8, rhs: PackedBlock8) -> PackedBlock8 {
+        // SAFETY:
+        // cfg(avx512) builds enable gfni;
+        // [Block8; 16] and __m128i are 16 bytes, every pattern valid.
+        unsafe {
+            let a: __m128i = transmute(lhs.0);
+            let b: __m128i = transmute(rhs.0);
+
+            PackedBlock8(transmute::<__m128i, [Block8; 16]>(_mm_gf2p8mul_epi8(a, b)))
         }
     }
 }
