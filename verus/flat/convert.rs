@@ -20,14 +20,13 @@
 //! (src/towers/block*.rs). Each masked-accumulation loop is
 //! proven to compute `bit_comb`, the XOR of `basis[i]` over
 //! the set bits of the input, which is φ on the model columns
-//! (`phi_is_bit_comb`). `mul_iso_N` and the non-aarch64
+//! (`phi_is_bit_comb`). `mul_iso_N` and the software
 //! multiply fallback are composition lemmas over the twins.
 
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-#[path = "bridge.rs"]
-pub mod bridge;
+use super::bridge;
 
 #[cfg(verus_keep_ghost)]
 use bridge::gf_model::{
@@ -1249,9 +1248,6 @@ pub proof fn mul_hardware_256_correct(x0: nat, x1: nat, y0: nat, y1: nat)
 {
     quad_lo_half(x0, x1, y0, y1);
     quad_hi_half(x0, x1, y0, y1);
-}
-
-fn main() {
 }
 
 } // verus!

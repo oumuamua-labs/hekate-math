@@ -23,38 +23,24 @@
 
 use vstd::prelude::*;
 
-#[path = "convert.rs"]
-pub mod convert;
-
-use convert::bridge::gf_model::{bit_comb, bit_comb_additive, pow2, xor, xor_split};
-use convert::bridge::neon_model::{
+use super::neon_t::{
     bytes16, bytes32, bytes64, hi8, lanes16, lanes32, lanes64, lo8, u128_bytes, vand_m8, vdup_m8,
     veor_m8, vqtbl1_m, vshr_m8, vtrn1_m, vtrn2_m, vuzp1_m, vuzp2_m,
 };
-use convert::bridge::{xor8_reflect, xor16_reflect, xor32_reflect, xor64_reflect};
-use convert::u128_shr_div;
+
+use crate::bridge::gf_model::bit_comb;
+use crate::convert::u128_shr_div;
+use crate::planes::{
+    byte_at, nibble_tables, plane_byte_8, plane_byte_8_correct, plane_byte_16,
+    plane_byte_16_correct, plane_byte_32, plane_byte_32_correct, plane_byte_64,
+    plane_byte_64_correct,
+};
 
 verus! {
 
 // ============================================================
-// Byte j of a value, and of the XOR of two
+// Byte j of a register as byte j of its value
 // ============================================================
-
-pub open spec fn byte_at(x: nat, j: int) -> nat {
-    (x / pow2((8 * j) as nat)) % 256
-}
-
-proof fn byte_at_xor(a: nat, b: nat, j: int)
-    requires 0 <= j
-    ensures byte_at(xor(a, b), j) == xor(byte_at(a, j), byte_at(b, j))
-{
-    let m = (8 * j) as nat;
-
-    xor_split(m, a, b);
-    xor_split(8, a / pow2(m), b / pow2(m));
-
-    assert(pow2(8) == 256) by (compute);
-}
 
 proof fn u128_byte(x: u128, j: int)
     requires 0 <= j < 16
@@ -67,17 +53,6 @@ proof fn u128_byte(x: u128, j: int)
 
     assert(u128_bytes(x)[j] == y as u8);
     assert((y as u8) as u128 == y % 256) by (bit_vector);
-}
-
-proof fn pair_byte(t0: u8, t1: u8, a: nat, b: nat, j: int)
-    requires
-        0 <= j,
-        t0 as nat == byte_at(a, j),
-        t1 as nat == byte_at(b, j),
-    ensures (t0 ^ t1) as nat == byte_at(xor(a, b), j)
-{
-    xor8_reflect(t0, t1);
-    byte_at_xor(a, b, j);
 }
 
 // ============================================================
@@ -574,19 +549,8 @@ pub proof fn transpose_correct(r: Seq<Seq<u8>>)
 }
 
 // ============================================================
-// Nibble tables: NIBBLE_PROMOTE_{N}_{p}_TO_128[j][v] is byte
-// j of the lift of nibble v at position p (build/main.rs).
+// The two nibbles of each byte lane
 // ============================================================
-
-pub open spec fn nibble_tables(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, n: nat, planes: int) -> bool {
-    &&& tbl.len() == planes
-    &&& forall|p: int, j: int| 0 <= p < planes && 0 <= j < 16 ==> (#[trigger] tbl[p][j]).len() == 16
-    &&& forall|p: int, j: int, v: int|
-        0 <= p < planes && 0 <= j < 16 && 0 <= v < 16 ==> (#[trigger] tbl[p][j][v]) as nat == byte_at(
-            bit_comb((v as nat) * pow2((4 * p) as nat), basis, n),
-            j,
-        )
-}
 
 pub open spec fn lo_nib(v: Seq<u8>) -> Seq<u8> {
     vand_m8(v, vdup_m8(0x0F, 16))
@@ -620,39 +584,11 @@ proof fn plane_8_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u8>, l:
     ensures planes_8(tbl, vals)[j][l] as nat == byte_at(bit_comb(vals[l] as nat, basis, 8), j)
 {
     let v = vals[l];
-    let lo = v & 0x0F;
-    let hi = v >> 4;
-    let hi_sh = (v >> 4) << 4;
 
-    assert(lo < 16 && hi < 16 && (lo ^ hi_sh) == v && hi_sh == 16 * hi) by (bit_vector)
-        requires
-            lo == v & 0x0F,
-            hi == v >> 4,
-            hi_sh == (v >> 4) << 4,
-    ;
+    assert(v & 0x0F < 16 && v >> 4 < 16) by (bit_vector);
+    assert(planes_8(tbl, vals)[j][l] == plane_byte_8(tbl, v, j));
 
-    let t0 = tbl[0][j][lo as int];
-    let t1 = tbl[1][j][hi as int];
-
-    assert(planes_8(tbl, vals)[j][l] == t0 ^ t1);
-
-    let p0 = pow2((4 * 0) as nat);
-    let p1 = pow2((4 * 1) as nat);
-
-    assert(pow2((4 * 0) as nat) == 1 && pow2((4 * 1) as nat) == 16) by (compute);
-    assert((lo as nat) * p0 == lo as nat && (hi as nat) * p1 == (hi as nat) * 16)
-        by (nonlinear_arith)
-        requires p0 == 1, p1 == 16;
-
-    let a = bit_comb(lo as nat, basis, 8);
-    let b = bit_comb((hi as nat) * 16, basis, 8);
-
-    assert(t0 as nat == byte_at(bit_comb((lo as nat) * p0, basis, 8), j));
-    assert(t1 as nat == byte_at(bit_comb((hi as nat) * p1, basis, 8), j));
-
-    pair_byte(t0, t1, a, b, j);
-    bit_comb_additive(lo as nat, (hi as nat) * 16, basis, 8);
-    xor8_reflect(lo, hi_sh);
+    plane_byte_8_correct(tbl, basis, v, j);
 }
 
 pub proof fn promote_batch_8_correct(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u8>)
@@ -790,84 +726,16 @@ proof fn plane_16_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u16>, 
     let n2 = b1 & 0x0F;
     let n3 = b1 >> 4;
 
-    let m0 = n0 as u16;
-    let m1 = (n1 as u16) << 4;
-    let m2 = (n2 as u16) << 8;
-    let m3 = (n3 as u16) << 12;
-
-    assert(n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16 && m1 == 16 * (n1 as u16) && m2 == 256 * (n2
-        as u16) && m3 == 4096 * (n3 as u16) && v == (m0 ^ m1) ^ (m2 ^ m3)) by (bit_vector)
+    assert(n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16) by (bit_vector)
         requires
-            b0 == v as u8,
-            b1 == (v >> 8) as u8,
             n0 == b0 & 0x0F,
             n1 == b0 >> 4,
             n2 == b1 & 0x0F,
             n3 == b1 >> 4,
-            m0 == n0 as u16,
-            m1 == (n1 as u16) << 4,
-            m2 == (n2 as u16) << 8,
-            m3 == (n3 as u16) << 12,
     ;
+    assert(planes_16(tbl, vals)[j][l] == plane_byte_16(tbl, v, j));
 
-    let t0 = tbl[0][j][n0 as int];
-    let t1 = tbl[1][j][n1 as int];
-    let t2 = tbl[2][j][n2 as int];
-    let t3 = tbl[3][j][n3 as int];
-
-    assert(planes_16(tbl, vals)[j][l] == (t0 ^ t1) ^ (t2 ^ t3));
-
-    let p0 = pow2((4 * 0) as nat);
-    let p1 = pow2((4 * 1) as nat);
-    let p2 = pow2((4 * 2) as nat);
-    let p3 = pow2((4 * 3) as nat);
-
-    assert(pow2((4 * 0) as nat) == 1 && pow2((4 * 1) as nat) == 16 && pow2((4 * 2) as nat) == 256
-        && pow2((4 * 3) as nat) == 4096) by (compute);
-
-    let x0 = (n0 as nat) * p0;
-    let x1 = (n1 as nat) * p1;
-    let x2 = (n2 as nat) * p2;
-    let x3 = (n3 as nat) * p3;
-
-    assert(x0 == m0 as nat && x1 == m1 as nat && x2 == m2 as nat && x3 == m3 as nat)
-        by (nonlinear_arith)
-        requires
-            p0 == 1,
-            p1 == 16,
-            p2 == 256,
-            p3 == 4096,
-            x0 == (n0 as nat) * p0,
-            x1 == (n1 as nat) * p1,
-            x2 == (n2 as nat) * p2,
-            x3 == (n3 as nat) * p3,
-            m0 as nat == n0 as nat,
-            m1 as nat == 16 * (n1 as nat),
-            m2 as nat == 256 * (n2 as nat),
-            m3 as nat == 4096 * (n3 as nat),
-    ;
-
-    let a0 = bit_comb(x0, basis, 16);
-    let a1 = bit_comb(x1, basis, 16);
-    let a2 = bit_comb(x2, basis, 16);
-    let a3 = bit_comb(x3, basis, 16);
-
-    assert(t0 as nat == byte_at(a0, j));
-    assert(t1 as nat == byte_at(a1, j));
-    assert(t2 as nat == byte_at(a2, j));
-    assert(t3 as nat == byte_at(a3, j));
-
-    pair_byte(t0, t1, a0, a1, j);
-    pair_byte(t2, t3, a2, a3, j);
-    pair_byte(t0 ^ t1, t2 ^ t3, xor(a0, a1), xor(a2, a3), j);
-
-    bit_comb_additive(x0, x1, basis, 16);
-    bit_comb_additive(x2, x3, basis, 16);
-    bit_comb_additive(xor(x0, x1), xor(x2, x3), basis, 16);
-
-    xor16_reflect(m0, m1);
-    xor16_reflect(m2, m3);
-    xor16_reflect(m0 ^ m1, m2 ^ m3);
+    plane_byte_16_correct(tbl, basis, v, j);
 }
 
 pub proof fn promote_batch_16_correct(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u16>)
@@ -1071,25 +939,9 @@ proof fn plane_32_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u32>, 
     let n6 = b3 & 0x0F;
     let n7 = b3 >> 4;
 
-    let m0 = n0 as u32;
-    let m1 = (n1 as u32) << 4;
-    let m2 = (n2 as u32) << 8;
-    let m3 = (n3 as u32) << 12;
-    let m4 = (n4 as u32) << 16;
-    let m5 = (n5 as u32) << 20;
-    let m6 = (n6 as u32) << 24;
-    let m7 = (n7 as u32) << 28;
-
-    assert(n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16 && n4 < 16 && n5 < 16 && n6 < 16 && n7 < 16
-        && m1 == 16 * (n1 as u32) && m2 == 256 * (n2 as u32) && m3 == 4096 * (n3 as u32) && m4
-        == 65536 * (n4 as u32) && m5 == 1048576 * (n5 as u32) && m6 == 16777216 * (n6 as u32) && m7
-        == 268435456 * (n7 as u32) && v == ((m0 ^ m1) ^ (m2 ^ m3)) ^ ((m4 ^ m5) ^ (m6 ^ m7)))
+    assert(n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16 && n4 < 16 && n5 < 16 && n6 < 16 && n7 < 16)
         by (bit_vector)
         requires
-            b0 == (v >> 0u32) as u8,
-            b1 == (v >> 8u32) as u8,
-            b2 == (v >> 16u32) as u8,
-            b3 == (v >> 24u32) as u8,
             n0 == b0 & 0x0F,
             n1 == b0 >> 4,
             n2 == b1 & 0x0F,
@@ -1098,14 +950,6 @@ proof fn plane_32_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u32>, 
             n5 == b2 >> 4,
             n6 == b3 & 0x0F,
             n7 == b3 >> 4,
-            m0 == n0 as u32,
-            m1 == (n1 as u32) << 4,
-            m2 == (n2 as u32) << 8,
-            m3 == (n3 as u32) << 12,
-            m4 == (n4 as u32) << 16,
-            m5 == (n5 as u32) << 20,
-            m6 == (n6 as u32) << 24,
-            m7 == (n7 as u32) << 28,
     ;
 
     assert(byte_plane_32(vals, 0)[l] == b0);
@@ -1113,116 +957,9 @@ proof fn plane_32_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u32>, 
     assert(byte_plane_32(vals, 2)[l] == b2);
     assert(byte_plane_32(vals, 3)[l] == b3);
 
-    let t0 = tbl[0][j][n0 as int];
-    let t1 = tbl[1][j][n1 as int];
-    let t2 = tbl[2][j][n2 as int];
-    let t3 = tbl[3][j][n3 as int];
-    let t4 = tbl[4][j][n4 as int];
-    let t5 = tbl[5][j][n5 as int];
-    let t6 = tbl[6][j][n6 as int];
-    let t7 = tbl[7][j][n7 as int];
+    assert(planes_32(tbl, vals)[j][l] == plane_byte_32(tbl, v, j));
 
-    assert(planes_32(tbl, vals)[j][l] == ((t0 ^ t1) ^ (t2 ^ t3)) ^ ((t4 ^ t5) ^ (t6 ^ t7)));
-
-    let p0 = pow2((4 * 0) as nat);
-    let p1 = pow2((4 * 1) as nat);
-    let p2 = pow2((4 * 2) as nat);
-    let p3 = pow2((4 * 3) as nat);
-    let p4 = pow2((4 * 4) as nat);
-    let p5 = pow2((4 * 5) as nat);
-    let p6 = pow2((4 * 6) as nat);
-    let p7 = pow2((4 * 7) as nat);
-
-    assert(pow2((4 * 0) as nat) == 1 && pow2((4 * 1) as nat) == 16 && pow2((4 * 2) as nat) == 256
-        && pow2((4 * 3) as nat) == 4096 && pow2((4 * 4) as nat) == 65536 && pow2((4 * 5) as nat)
-        == 1048576 && pow2((4 * 6) as nat) == 16777216 && pow2((4 * 7) as nat) == 268435456)
-        by (compute);
-
-    let x0 = (n0 as nat) * p0;
-    let x1 = (n1 as nat) * p1;
-    let x2 = (n2 as nat) * p2;
-    let x3 = (n3 as nat) * p3;
-    let x4 = (n4 as nat) * p4;
-    let x5 = (n5 as nat) * p5;
-    let x6 = (n6 as nat) * p6;
-    let x7 = (n7 as nat) * p7;
-
-    assert(x0 == m0 as nat && x1 == m1 as nat && x2 == m2 as nat && x3 == m3 as nat && x4 == m4
-        as nat && x5 == m5 as nat && x6 == m6 as nat && x7 == m7 as nat) by (nonlinear_arith)
-        requires
-            p0 == 1,
-            p1 == 16,
-            p2 == 256,
-            p3 == 4096,
-            p4 == 65536,
-            p5 == 1048576,
-            p6 == 16777216,
-            p7 == 268435456,
-            x0 == (n0 as nat) * p0,
-            x1 == (n1 as nat) * p1,
-            x2 == (n2 as nat) * p2,
-            x3 == (n3 as nat) * p3,
-            x4 == (n4 as nat) * p4,
-            x5 == (n5 as nat) * p5,
-            x6 == (n6 as nat) * p6,
-            x7 == (n7 as nat) * p7,
-            m0 as nat == n0 as nat,
-            m1 as nat == 16 * (n1 as nat),
-            m2 as nat == 256 * (n2 as nat),
-            m3 as nat == 4096 * (n3 as nat),
-            m4 as nat == 65536 * (n4 as nat),
-            m5 as nat == 1048576 * (n5 as nat),
-            m6 as nat == 16777216 * (n6 as nat),
-            m7 as nat == 268435456 * (n7 as nat),
-    ;
-
-    let a0 = bit_comb(x0, basis, 32);
-    let a1 = bit_comb(x1, basis, 32);
-    let a2 = bit_comb(x2, basis, 32);
-    let a3 = bit_comb(x3, basis, 32);
-    let a4 = bit_comb(x4, basis, 32);
-    let a5 = bit_comb(x5, basis, 32);
-    let a6 = bit_comb(x6, basis, 32);
-    let a7 = bit_comb(x7, basis, 32);
-
-    assert(t0 as nat == byte_at(a0, j));
-    assert(t1 as nat == byte_at(a1, j));
-    assert(t2 as nat == byte_at(a2, j));
-    assert(t3 as nat == byte_at(a3, j));
-    assert(t4 as nat == byte_at(a4, j));
-    assert(t5 as nat == byte_at(a5, j));
-    assert(t6 as nat == byte_at(a6, j));
-    assert(t7 as nat == byte_at(a7, j));
-
-    pair_byte(t0, t1, a0, a1, j);
-    pair_byte(t2, t3, a2, a3, j);
-    pair_byte(t4, t5, a4, a5, j);
-    pair_byte(t6, t7, a6, a7, j);
-    pair_byte(t0 ^ t1, t2 ^ t3, xor(a0, a1), xor(a2, a3), j);
-    pair_byte(t4 ^ t5, t6 ^ t7, xor(a4, a5), xor(a6, a7), j);
-    pair_byte(
-        (t0 ^ t1) ^ (t2 ^ t3),
-        (t4 ^ t5) ^ (t6 ^ t7),
-        xor(xor(a0, a1), xor(a2, a3)),
-        xor(xor(a4, a5), xor(a6, a7)),
-        j,
-    );
-
-    bit_comb_additive(x0, x1, basis, 32);
-    bit_comb_additive(x2, x3, basis, 32);
-    bit_comb_additive(x4, x5, basis, 32);
-    bit_comb_additive(x6, x7, basis, 32);
-    bit_comb_additive(xor(x0, x1), xor(x2, x3), basis, 32);
-    bit_comb_additive(xor(x4, x5), xor(x6, x7), basis, 32);
-    bit_comb_additive(xor(xor(x0, x1), xor(x2, x3)), xor(xor(x4, x5), xor(x6, x7)), basis, 32);
-
-    xor32_reflect(m0, m1);
-    xor32_reflect(m2, m3);
-    xor32_reflect(m4, m5);
-    xor32_reflect(m6, m7);
-    xor32_reflect(m0 ^ m1, m2 ^ m3);
-    xor32_reflect(m4 ^ m5, m6 ^ m7);
-    xor32_reflect((m0 ^ m1) ^ (m2 ^ m3), (m4 ^ m5) ^ (m6 ^ m7));
+    plane_byte_32_correct(tbl, basis, v, j);
 }
 
 pub proof fn promote_batch_32_correct(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u32>)
@@ -1514,24 +1251,14 @@ pub open spec fn promote_batch_64_twin(tbl: Seq<Seq<Seq<u8>>>, vals: Seq<u64>) -
     transpose_16x16_twin(planes_64(tbl, vals))
 }
 
-proof fn nibble_64_lane(
-    tbl: Seq<Seq<Seq<u8>>>,
-    basis: Seq<nat>,
-    vals: Seq<u64>,
-    l: int,
-    j: int,
-    p: int,
-    n: u8,
-)
+proof fn nibble_64_lane(tbl: Seq<Seq<Seq<u8>>>, vals: Seq<u64>, l: int, j: int, p: int, n: u8)
     requires
         vals.len() == 16,
-        nibble_tables(tbl, basis, 64, 16),
         0 <= l < 16,
-        0 <= j < 16,
         0 <= p < 16,
         n < 16,
         nib_64(vals, p)[l] == n,
-    ensures look_64(tbl, vals, p, j)[l] as nat == byte_at(bit_comb((n as nat) * pow2((4 * p) as nat), basis, 64), j)
+    ensures look_64(tbl, vals, p, j)[l] == tbl[p][j][n as int]
 {
     uzp_64(vals);
 }
@@ -1574,42 +1301,10 @@ proof fn plane_64_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u64>, 
     let n14 = b7 & 0x0F;
     let n15 = b7 >> 4;
 
-    let m0 = n0 as u64;
-    let m1 = (n1 as u64) << 4;
-    let m2 = (n2 as u64) << 8;
-    let m3 = (n3 as u64) << 12;
-    let m4 = (n4 as u64) << 16;
-    let m5 = (n5 as u64) << 20;
-    let m6 = (n6 as u64) << 24;
-    let m7 = (n7 as u64) << 28;
-    let m8 = (n8 as u64) << 32;
-    let m9 = (n9 as u64) << 36;
-    let m10 = (n10 as u64) << 40;
-    let m11 = (n11 as u64) << 44;
-    let m12 = (n12 as u64) << 48;
-    let m13 = (n13 as u64) << 52;
-    let m14 = (n14 as u64) << 56;
-    let m15 = (n15 as u64) << 60;
-
     assert(n0 < 16 && n1 < 16 && n2 < 16 && n3 < 16 && n4 < 16 && n5 < 16 && n6 < 16 && n7 < 16 && n8
-        < 16 && n9 < 16 && n10 < 16 && n11 < 16 && n12 < 16 && n13 < 16 && n14 < 16 && n15 < 16 && m1
-        == 0x10 * (n1 as u64) && m2 == 0x100 * (n2 as u64) && m3 == 0x1000 * (n3 as u64) && m4
-        == 0x10000 * (n4 as u64) && m5 == 0x100000 * (n5 as u64) && m6 == 0x1000000 * (n6 as u64)
-        && m7 == 0x10000000 * (n7 as u64) && m8 == 0x100000000 * (n8 as u64) && m9
-        == 0x1000000000 * (n9 as u64) && m10 == 0x10000000000 * (n10 as u64) && m11
-        == 0x100000000000 * (n11 as u64) && m12 == 0x1000000000000 * (n12 as u64) && m13
-        == 0x10000000000000 * (n13 as u64) && m14 == 0x100000000000000 * (n14 as u64) && m15
-        == 0x1000000000000000 * (n15 as u64) && v == (((m0 ^ m1) ^ (m2 ^ m3)) ^ ((m4 ^ m5) ^ (m6
-        ^ m7))) ^ (((m8 ^ m9) ^ (m10 ^ m11)) ^ ((m12 ^ m13) ^ (m14 ^ m15)))) by (bit_vector)
+        < 16 && n9 < 16 && n10 < 16 && n11 < 16 && n12 < 16 && n13 < 16 && n14 < 16 && n15 < 16)
+        by (bit_vector)
         requires
-            b0 == (v >> 0u64) as u8,
-            b1 == (v >> 8u64) as u8,
-            b2 == (v >> 16u64) as u8,
-            b3 == (v >> 24u64) as u8,
-            b4 == (v >> 32u64) as u8,
-            b5 == (v >> 40u64) as u8,
-            b6 == (v >> 48u64) as u8,
-            b7 == (v >> 56u64) as u8,
             n0 == b0 & 0x0F,
             n1 == b0 >> 4,
             n2 == b1 & 0x0F,
@@ -1626,22 +1321,6 @@ proof fn plane_64_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u64>, 
             n13 == b6 >> 4,
             n14 == b7 & 0x0F,
             n15 == b7 >> 4,
-            m0 == n0 as u64,
-            m1 == (n1 as u64) << 4,
-            m2 == (n2 as u64) << 8,
-            m3 == (n3 as u64) << 12,
-            m4 == (n4 as u64) << 16,
-            m5 == (n5 as u64) << 20,
-            m6 == (n6 as u64) << 24,
-            m7 == (n7 as u64) << 28,
-            m8 == (n8 as u64) << 32,
-            m9 == (n9 as u64) << 36,
-            m10 == (n10 as u64) << 40,
-            m11 == (n11 as u64) << 44,
-            m12 == (n12 as u64) << 48,
-            m13 == (n13 as u64) << 52,
-            m14 == (n14 as u64) << 56,
-            m15 == (n15 as u64) << 60,
     ;
 
     assert(byte_plane_64(vals, 0)[l] == b0);
@@ -1653,214 +1332,26 @@ proof fn plane_64_lane(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u64>, 
     assert(byte_plane_64(vals, 6)[l] == b6);
     assert(byte_plane_64(vals, 7)[l] == b7);
 
-    assert(pow2((4 * 0) as nat) == 0x1 && pow2((4 * 1) as nat) == 0x10 && pow2((4 * 2) as nat)
-        == 0x100 && pow2((4 * 3) as nat) == 0x1000 && pow2((4 * 4) as nat) == 0x10000 && pow2((4
-        * 5) as nat) == 0x100000 && pow2((4 * 6) as nat) == 0x1000000 && pow2((4 * 7) as nat)
-        == 0x10000000 && pow2((4 * 8) as nat) == 0x100000000 && pow2((4 * 9) as nat)
-        == 0x1000000000 && pow2((4 * 10) as nat) == 0x10000000000 && pow2((4 * 11) as nat)
-        == 0x100000000000 && pow2((4 * 12) as nat) == 0x1000000000000 && pow2((4 * 13) as nat)
-        == 0x10000000000000 && pow2((4 * 14) as nat) == 0x100000000000000 && pow2((4 * 15) as nat)
-        == 0x1000000000000000) by (compute);
+    nibble_64_lane(tbl, vals, l, j, 0, n0);
+    nibble_64_lane(tbl, vals, l, j, 1, n1);
+    nibble_64_lane(tbl, vals, l, j, 2, n2);
+    nibble_64_lane(tbl, vals, l, j, 3, n3);
+    nibble_64_lane(tbl, vals, l, j, 4, n4);
+    nibble_64_lane(tbl, vals, l, j, 5, n5);
+    nibble_64_lane(tbl, vals, l, j, 6, n6);
+    nibble_64_lane(tbl, vals, l, j, 7, n7);
+    nibble_64_lane(tbl, vals, l, j, 8, n8);
+    nibble_64_lane(tbl, vals, l, j, 9, n9);
+    nibble_64_lane(tbl, vals, l, j, 10, n10);
+    nibble_64_lane(tbl, vals, l, j, 11, n11);
+    nibble_64_lane(tbl, vals, l, j, 12, n12);
+    nibble_64_lane(tbl, vals, l, j, 13, n13);
+    nibble_64_lane(tbl, vals, l, j, 14, n14);
+    nibble_64_lane(tbl, vals, l, j, 15, n15);
 
-    let x0 = (n0 as nat) * pow2((4 * 0) as nat);
-    let x1 = (n1 as nat) * pow2((4 * 1) as nat);
-    let x2 = (n2 as nat) * pow2((4 * 2) as nat);
-    let x3 = (n3 as nat) * pow2((4 * 3) as nat);
-    let x4 = (n4 as nat) * pow2((4 * 4) as nat);
-    let x5 = (n5 as nat) * pow2((4 * 5) as nat);
-    let x6 = (n6 as nat) * pow2((4 * 6) as nat);
-    let x7 = (n7 as nat) * pow2((4 * 7) as nat);
-    let x8 = (n8 as nat) * pow2((4 * 8) as nat);
-    let x9 = (n9 as nat) * pow2((4 * 9) as nat);
-    let x10 = (n10 as nat) * pow2((4 * 10) as nat);
-    let x11 = (n11 as nat) * pow2((4 * 11) as nat);
-    let x12 = (n12 as nat) * pow2((4 * 12) as nat);
-    let x13 = (n13 as nat) * pow2((4 * 13) as nat);
-    let x14 = (n14 as nat) * pow2((4 * 14) as nat);
-    let x15 = (n15 as nat) * pow2((4 * 15) as nat);
+    assert(planes_64(tbl, vals)[j][l] == plane_byte_64(tbl, v, j));
 
-    assert(x0 == m0 as nat && x1 == m1 as nat && x2 == m2 as nat && x3 == m3 as nat && x4 == m4
-        as nat && x5 == m5 as nat && x6 == m6 as nat && x7 == m7 as nat && x8 == m8 as nat && x9
-        == m9 as nat && x10 == m10 as nat && x11 == m11 as nat && x12 == m12 as nat && x13 == m13
-        as nat && x14 == m14 as nat && x15 == m15 as nat) by (nonlinear_arith)
-        requires
-            pow2((4 * 0) as nat) == 0x1,
-            pow2((4 * 1) as nat) == 0x10,
-            pow2((4 * 2) as nat) == 0x100,
-            pow2((4 * 3) as nat) == 0x1000,
-            pow2((4 * 4) as nat) == 0x10000,
-            pow2((4 * 5) as nat) == 0x100000,
-            pow2((4 * 6) as nat) == 0x1000000,
-            pow2((4 * 7) as nat) == 0x10000000,
-            pow2((4 * 8) as nat) == 0x100000000,
-            pow2((4 * 9) as nat) == 0x1000000000,
-            pow2((4 * 10) as nat) == 0x10000000000,
-            pow2((4 * 11) as nat) == 0x100000000000,
-            pow2((4 * 12) as nat) == 0x1000000000000,
-            pow2((4 * 13) as nat) == 0x10000000000000,
-            pow2((4 * 14) as nat) == 0x100000000000000,
-            pow2((4 * 15) as nat) == 0x1000000000000000,
-            x0 == (n0 as nat) * pow2((4 * 0) as nat),
-            x1 == (n1 as nat) * pow2((4 * 1) as nat),
-            x2 == (n2 as nat) * pow2((4 * 2) as nat),
-            x3 == (n3 as nat) * pow2((4 * 3) as nat),
-            x4 == (n4 as nat) * pow2((4 * 4) as nat),
-            x5 == (n5 as nat) * pow2((4 * 5) as nat),
-            x6 == (n6 as nat) * pow2((4 * 6) as nat),
-            x7 == (n7 as nat) * pow2((4 * 7) as nat),
-            x8 == (n8 as nat) * pow2((4 * 8) as nat),
-            x9 == (n9 as nat) * pow2((4 * 9) as nat),
-            x10 == (n10 as nat) * pow2((4 * 10) as nat),
-            x11 == (n11 as nat) * pow2((4 * 11) as nat),
-            x12 == (n12 as nat) * pow2((4 * 12) as nat),
-            x13 == (n13 as nat) * pow2((4 * 13) as nat),
-            x14 == (n14 as nat) * pow2((4 * 14) as nat),
-            x15 == (n15 as nat) * pow2((4 * 15) as nat),
-            m0 as nat == n0 as nat,
-            m1 as nat == 0x10 * (n1 as nat),
-            m2 as nat == 0x100 * (n2 as nat),
-            m3 as nat == 0x1000 * (n3 as nat),
-            m4 as nat == 0x10000 * (n4 as nat),
-            m5 as nat == 0x100000 * (n5 as nat),
-            m6 as nat == 0x1000000 * (n6 as nat),
-            m7 as nat == 0x10000000 * (n7 as nat),
-            m8 as nat == 0x100000000 * (n8 as nat),
-            m9 as nat == 0x1000000000 * (n9 as nat),
-            m10 as nat == 0x10000000000 * (n10 as nat),
-            m11 as nat == 0x100000000000 * (n11 as nat),
-            m12 as nat == 0x1000000000000 * (n12 as nat),
-            m13 as nat == 0x10000000000000 * (n13 as nat),
-            m14 as nat == 0x100000000000000 * (n14 as nat),
-            m15 as nat == 0x1000000000000000 * (n15 as nat),
-    ;
-
-    let a0 = bit_comb(x0, basis, 64);
-    let a1 = bit_comb(x1, basis, 64);
-    let a2 = bit_comb(x2, basis, 64);
-    let a3 = bit_comb(x3, basis, 64);
-    let a4 = bit_comb(x4, basis, 64);
-    let a5 = bit_comb(x5, basis, 64);
-    let a6 = bit_comb(x6, basis, 64);
-    let a7 = bit_comb(x7, basis, 64);
-    let a8 = bit_comb(x8, basis, 64);
-    let a9 = bit_comb(x9, basis, 64);
-    let a10 = bit_comb(x10, basis, 64);
-    let a11 = bit_comb(x11, basis, 64);
-    let a12 = bit_comb(x12, basis, 64);
-    let a13 = bit_comb(x13, basis, 64);
-    let a14 = bit_comb(x14, basis, 64);
-    let a15 = bit_comb(x15, basis, 64);
-
-    let t0 = look_64(tbl, vals, 0, j)[l];
-    let t1 = look_64(tbl, vals, 1, j)[l];
-    let t2 = look_64(tbl, vals, 2, j)[l];
-    let t3 = look_64(tbl, vals, 3, j)[l];
-    let t4 = look_64(tbl, vals, 4, j)[l];
-    let t5 = look_64(tbl, vals, 5, j)[l];
-    let t6 = look_64(tbl, vals, 6, j)[l];
-    let t7 = look_64(tbl, vals, 7, j)[l];
-    let t8 = look_64(tbl, vals, 8, j)[l];
-    let t9 = look_64(tbl, vals, 9, j)[l];
-    let t10 = look_64(tbl, vals, 10, j)[l];
-    let t11 = look_64(tbl, vals, 11, j)[l];
-    let t12 = look_64(tbl, vals, 12, j)[l];
-    let t13 = look_64(tbl, vals, 13, j)[l];
-    let t14 = look_64(tbl, vals, 14, j)[l];
-    let t15 = look_64(tbl, vals, 15, j)[l];
-
-    nibble_64_lane(tbl, basis, vals, l, j, 0, n0);
-    nibble_64_lane(tbl, basis, vals, l, j, 1, n1);
-    nibble_64_lane(tbl, basis, vals, l, j, 2, n2);
-    nibble_64_lane(tbl, basis, vals, l, j, 3, n3);
-    nibble_64_lane(tbl, basis, vals, l, j, 4, n4);
-    nibble_64_lane(tbl, basis, vals, l, j, 5, n5);
-    nibble_64_lane(tbl, basis, vals, l, j, 6, n6);
-    nibble_64_lane(tbl, basis, vals, l, j, 7, n7);
-    nibble_64_lane(tbl, basis, vals, l, j, 8, n8);
-    nibble_64_lane(tbl, basis, vals, l, j, 9, n9);
-    nibble_64_lane(tbl, basis, vals, l, j, 10, n10);
-    nibble_64_lane(tbl, basis, vals, l, j, 11, n11);
-    nibble_64_lane(tbl, basis, vals, l, j, 12, n12);
-    nibble_64_lane(tbl, basis, vals, l, j, 13, n13);
-    nibble_64_lane(tbl, basis, vals, l, j, 14, n14);
-    nibble_64_lane(tbl, basis, vals, l, j, 15, n15);
-
-    assert(planes_64(tbl, vals)[j][l] == (((t0 ^ t1) ^ (t2 ^ t3)) ^ ((t4 ^ t5) ^ (t6 ^ t7))) ^ (((t8
-        ^ t9) ^ (t10 ^ t11)) ^ ((t12 ^ t13) ^ (t14 ^ t15))));
-
-    pair_byte(t0, t1, a0, a1, j);
-    pair_byte(t2, t3, a2, a3, j);
-    pair_byte(t4, t5, a4, a5, j);
-    pair_byte(t6, t7, a6, a7, j);
-    pair_byte(t8, t9, a8, a9, j);
-    pair_byte(t10, t11, a10, a11, j);
-    pair_byte(t12, t13, a12, a13, j);
-    pair_byte(t14, t15, a14, a15, j);
-    pair_byte(t0 ^ t1, t2 ^ t3, xor(a0, a1), xor(a2, a3), j);
-    pair_byte(t4 ^ t5, t6 ^ t7, xor(a4, a5), xor(a6, a7), j);
-    pair_byte(t8 ^ t9, t10 ^ t11, xor(a8, a9), xor(a10, a11), j);
-    pair_byte(t12 ^ t13, t14 ^ t15, xor(a12, a13), xor(a14, a15), j);
-    pair_byte(
-        (t0 ^ t1) ^ (t2 ^ t3),
-        (t4 ^ t5) ^ (t6 ^ t7),
-        xor(xor(a0, a1), xor(a2, a3)),
-        xor(xor(a4, a5), xor(a6, a7)),
-        j,
-    );
-    pair_byte(
-        (t8 ^ t9) ^ (t10 ^ t11),
-        (t12 ^ t13) ^ (t14 ^ t15),
-        xor(xor(a8, a9), xor(a10, a11)),
-        xor(xor(a12, a13), xor(a14, a15)),
-        j,
-    );
-    pair_byte(
-        ((t0 ^ t1) ^ (t2 ^ t3)) ^ ((t4 ^ t5) ^ (t6 ^ t7)),
-        ((t8 ^ t9) ^ (t10 ^ t11)) ^ ((t12 ^ t13) ^ (t14 ^ t15)),
-        xor(xor(xor(a0, a1), xor(a2, a3)), xor(xor(a4, a5), xor(a6, a7))),
-        xor(xor(xor(a8, a9), xor(a10, a11)), xor(xor(a12, a13), xor(a14, a15))),
-        j,
-    );
-
-    bit_comb_additive(x0, x1, basis, 64);
-    bit_comb_additive(x2, x3, basis, 64);
-    bit_comb_additive(x4, x5, basis, 64);
-    bit_comb_additive(x6, x7, basis, 64);
-    bit_comb_additive(x8, x9, basis, 64);
-    bit_comb_additive(x10, x11, basis, 64);
-    bit_comb_additive(x12, x13, basis, 64);
-    bit_comb_additive(x14, x15, basis, 64);
-    bit_comb_additive(xor(x0, x1), xor(x2, x3), basis, 64);
-    bit_comb_additive(xor(x4, x5), xor(x6, x7), basis, 64);
-    bit_comb_additive(xor(x8, x9), xor(x10, x11), basis, 64);
-    bit_comb_additive(xor(x12, x13), xor(x14, x15), basis, 64);
-    bit_comb_additive(xor(xor(x0, x1), xor(x2, x3)), xor(xor(x4, x5), xor(x6, x7)), basis, 64);
-    bit_comb_additive(xor(xor(x8, x9), xor(x10, x11)), xor(xor(x12, x13), xor(x14, x15)), basis, 64);
-    bit_comb_additive(
-        xor(xor(xor(x0, x1), xor(x2, x3)), xor(xor(x4, x5), xor(x6, x7))),
-        xor(xor(xor(x8, x9), xor(x10, x11)), xor(xor(x12, x13), xor(x14, x15))),
-        basis,
-        64,
-    );
-
-    xor64_reflect(m0, m1);
-    xor64_reflect(m2, m3);
-    xor64_reflect(m4, m5);
-    xor64_reflect(m6, m7);
-    xor64_reflect(m8, m9);
-    xor64_reflect(m10, m11);
-    xor64_reflect(m12, m13);
-    xor64_reflect(m14, m15);
-    xor64_reflect(m0 ^ m1, m2 ^ m3);
-    xor64_reflect(m4 ^ m5, m6 ^ m7);
-    xor64_reflect(m8 ^ m9, m10 ^ m11);
-    xor64_reflect(m12 ^ m13, m14 ^ m15);
-    xor64_reflect((m0 ^ m1) ^ (m2 ^ m3), (m4 ^ m5) ^ (m6 ^ m7));
-    xor64_reflect((m8 ^ m9) ^ (m10 ^ m11), (m12 ^ m13) ^ (m14 ^ m15));
-    xor64_reflect(
-        ((m0 ^ m1) ^ (m2 ^ m3)) ^ ((m4 ^ m5) ^ (m6 ^ m7)),
-        ((m8 ^ m9) ^ (m10 ^ m11)) ^ ((m12 ^ m13) ^ (m14 ^ m15)),
-    );
+    plane_byte_64_correct(tbl, basis, v, j);
 }
 
 pub proof fn promote_batch_64_correct(tbl: Seq<Seq<Seq<u8>>>, basis: Seq<nat>, vals: Seq<u64>)
@@ -1913,9 +1404,6 @@ pub proof fn promote_batch_64_lane(
     }
 
     assert(promote_batch_64_twin(tbl, vals)[l] =~= u128_bytes(x));
-}
-
-fn main() {
 }
 
 }

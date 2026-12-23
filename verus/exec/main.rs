@@ -19,9 +19,14 @@
 mod constants {
     include!(concat!(env!("OUT_DIR"), "/generated_constants.rs"));
 }
+#[cfg(avx512)]
+#[allow(dead_code)]
+#[path = "../flat/x86_64/avx512_exec.rs"]
+mod avx512_exec;
 #[allow(dead_code)]
 #[path = "../tower/block8.rs"]
 mod block8;
+mod census;
 #[allow(dead_code)]
 #[path = "../flat/convert.rs"]
 mod convert;
@@ -37,9 +42,15 @@ mod convert;
 mod fft;
 #[cfg(pmull)]
 #[allow(dead_code)]
-#[path = "../flat/neon_exec.rs"]
+#[path = "../flat/aarch64/neon_exec.rs"]
 mod neon_exec;
 mod pins;
 #[cfg(pmull)]
-mod rows;
+mod rows_aarch64;
+#[cfg(pclmul)]
+mod rows_x86_64;
+#[cfg(pclmul)]
+#[allow(dead_code, clippy::too_many_arguments)]
+#[path = "../flat/x86_64/sse_exec.rs"]
+mod sse_exec;
 mod twins;

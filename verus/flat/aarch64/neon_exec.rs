@@ -16,17 +16,13 @@
 // limitations under the License.
 
 //! Executable twins of the `neon_t.rs` rows, each
-//! proven equal to its row; `verus/exec/rows.rs`
+//! proven equal to its row; `verus/exec/rows_aarch64.rs`
 //! runs them against the intrinsics.
 
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-#[path = "neon_t.rs"]
-pub mod neon_t;
-
-#[cfg(verus_keep_ghost)]
-use neon_t::{
+use super::neon_t::{
     bytes16, bytes32, bytes64, clmul8_lane, hi64, lanes16, lanes32, lanes64, lanes64_u128, lo64,
     u128_bytes, u128_lanes64, vand_m8, vcombine_m8, vdup_m8, vdupq_n_p64_m, veor_m8, veor_m16,
     veor_m64, vextq_m, vget_high_m8, vget_low_m8, vmovn_m16, vmull_high_p64_m, vmull_p8_m,
@@ -780,9 +776,6 @@ pub fn bytes64_x(s: &[u64]) -> (r: Vec<u8>)
     assert(r@ =~= bytes64(s@));
 
     r
-}
-
-fn main() {
 }
 
 }

@@ -19,10 +19,10 @@
 //! path uses. Definitions only, zero proof content: every spec
 //! fn transcribes one instruction's operation from the Arm ARM
 //! (DDI 0487 M.d, A-profile). The tie to real silicon is dynamic,
-//! `verus/exec/rows.rs` and `tests/neon_differential.rs`, and
-//! every row is trusted, per TRUSTED_AXIOMS.md. Vectors are lane
-//! Seqs, lane 0 first; the `u128`/lane-array transmute view
-//! is little-endian (AAPCS64, `aarch64_be` unsupported).
+//! `verus/exec/rows_aarch64.rs` and `kernel_differential.rs`,
+//! and every row is trusted, per TRUSTED_AXIOMS.md. Vectors are
+//! lane Seqs, lane 0 first; the `u128`/lane-array transmute
+//! view is little-endian (AAPCS64, `aarch64_be` unsupported).
 
 use vstd::prelude::*;
 
@@ -244,9 +244,6 @@ pub open spec fn u128_lanes64(x: u128) -> Seq<u64> {
 
 pub open spec fn lanes64_u128(s: Seq<u64>) -> u128 {
     (s[0] as u128) | ((s[1] as u128) << 64)
-}
-
-fn main() {
 }
 
 } // verus!
