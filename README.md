@@ -10,8 +10,8 @@
 Hardware-accelerated binary tower fields for zero-knowledge proof systems, with machine-checked Verus proofs.
 
 `hekate-math` runs the tower to 𝔽(2^256) for Sumcheck, GKR-based provers, and Binius
-protocols. A basis isomorphism maps tower elements onto PMULL, the ARMv8 NEON carry-less
-multiply; x86_64 takes the software path, with PCLMULQDQ on the roadmap.
+protocols. A basis isomorphism maps tower elements onto the CPU's carry-less multiply:
+PMULL on aarch64, PCLMULQDQ on x86_64, VPCLMULQDQ under AVX-512.
 
 `no-std` compatible. Default execution paths are constant-time (unproved) against side-channel
 attacks. The type system separates canonical (tower) from polynomial (flat/hardware) representations.
@@ -195,8 +195,8 @@ fn example_fft() {
 tower is rooted at 𝔽(2^8) (AES field), not 𝔽₂: `Bit` is an embedded subfield,
 making this a hybrid tower.
 
-| Height | Field     | Implementation | Extension Constant (β)                        |
-|:-------|:----------|:---------------|:----------------------------------------------|
+| Height | Field    | Implementation | Extension Constant (β)                        |
+|:-------|:---------|:---------------|:----------------------------------------------|
 | 0      | 𝔽₂       | `Bit`          | N/A                                           |
 | 3      | 𝔽(2^8)   | `Block8`       | *Base field* (AES poly)                       |
 | 4      | 𝔽(2^16)  | `Block16`      | 0x20 ∈ Block8                                 |
@@ -209,8 +209,8 @@ making this a hybrid tower.
 
 φ: 𝔽(Tower) ↔ 𝔽(Hardware). Canonical values stay in `F`, hardware values in
 `Flat<F>`. The two are distinct types; mixing them is a compile error.
-Recursion is cheap in the first basis, CLMUL in the second. Change-of-basis
-matrices are constant-time bit-sliced by default, cached lookups under `table-math`.
+Change-of-basis matrices are constant-time bit-sliced by default, cached lookups
+under `table-math`.
 
 ## Security Model
 
@@ -225,36 +225,54 @@ Timing behaviour is a build-time choice. Pick per deployment.
 
 * **Basis Conversion**: By default, φ and φ⁻¹ are computed using constant-time bit-sliced matrix
   multiplication, independent of the input value.
-* **Hardware Arithmetic**: carry-less multiply (`PMULL`, `PCLMULQDQ`), constant-latency on current
-  microarchitectures. `Block64::mul` takes it in every build, `Block128::mul` under `table-math`.
+* **Hardware Arithmetic**: carry-less multiply (`PMULL`, `PCLMULQDQ`, `VPCLMULQDQ`) and `GF2P8MULB`,
+  constant-latency on current microarchitectures. Where the build has that multiply, `Block64::mul`
+  takes it, and `Block128::mul` does under `table-math`.
 * **Tower Arithmetic**: `table-math` replaces `Block8::mul`, `square` and `mul_tau` with lookup
   tables and a zero-operand branch.
 
 ## Formal Verification
 
 [`verus/`](verus/README.md) holds standalone [Verus](https://github.com/verus-lang/verus) proofs,
-outside the crate build: 3133 function verifications over 871 distinct functions in 18 units, 0 errors.
-Tower `mul` and `invert`, the NEON kernels, the constant-time conversions and batch promotes, and the
-additive FFT are proven against the GF(2^k) model, relative to two build-discharged axioms and the
-transcription seams registered in [`verus/TRUSTED_AXIOMS.md`](verus/TRUSTED_AXIOMS.md).
+outside the crate build: 2937 function verifications over 1467 distinct functions in 12 units, 0 errors.
+Tower `mul` and `invert`, the NEON, SSE and AVX-512 kernels, the constant-time conversions and batch
+promotes, and the additive FFT are proven against the GF(2^k) model, relative to two build-discharged
+axioms and the transcription seams registered in [`verus/TRUSTED_AXIOMS.md`](verus/TRUSTED_AXIOMS.md).
 
 ## Hardware Support
 
-| Architecture | Feature Requirement | Instructions Used                            | Status      |
-|:-------------|:--------------------|:---------------------------------------------|:------------|
-| **aarch64**  | `neon`, `aes`       | `pmull`/`pmull2`, `eor`, `ext`, `uzp`, `tbl` | Production  |
-| **x86_64**   | N/A                 | `xor`, `sw_mul`                              | Development |
+| Architecture | Feature Requirement                                               | Instructions Used                            |
+|:-------------|:------------------------------------------------------------------|:---------------------------------------------|
+| **aarch64**  | `neon`, `aes`                                                     | `pmull`/`pmull2`, `eor`, `ext`, `uzp`, `tbl` |
+| **x86_64**   | `pclmulqdq`, `sse4.1`                                             | `pclmulqdq`, `pxor`, `pshufb`, `punpck*`     |
+| **x86_64**   | those and `avx512f`, `avx512bw`, `avx512vl`, `vpclmulqdq`, `gfni` | `vpclmulqdq`, `gf2p8mulb`, `vpshufb`         |
+| any other    | none                                                              | `xor`, software multiply                     |
 
-PMULL sits behind the `aes` target feature, off by default on
-`aarch64-unknown-linux-gnu`. Without it the flat kernels take the
-software path (constant-time under default features): same results,
-lower throughput.
+The build picks the kernels from its target features: no cargo feature
+and no runtime dispatch. PMULL sits behind the `aes` target feature, off
+by default on `aarch64-unknown-linux-gnu`. Without the features of a
+row, the multiplies that need them take the software path (constant-time
+under default features): same results, lower throughput.
 
 ```bash
+# aarch64 Linux
 RUSTFLAGS="-C target-feature=+aes" cargo build --release
+# x86_64, PCLMULQDQ
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" cargo build --release
+# x86_64, AVX-512 with VPCLMULQDQ and GFNI
+RUSTFLAGS="-C target-cpu=icelake-server" cargo build --release
 ```
 
-*Note: Native AVX2/PCLMULQDQ implementation for x86_64 is on the roadmap.*
+`x86-64-v3` has no `pclmulqdq`. It gives the second row VEX encoding and
+256-bit XOR loops from LLVM, and a CPU without AVX2 builds that row with
+`-C target-feature=+pclmulqdq,+sse4.1`.
+
+A CPU that lacks a feature of the build faults on an illegal instruction
+or computes other values (LZCNT executes as BSR). Call
+`hekate_math::cpu_supported()` once at start and exit on `false`: it
+checks the build's target features on x86_64 outside SGX and on aarch64
+Linux and Android, and returns `true` on any other target, where it has
+no detection path.
 
 ## License
 
