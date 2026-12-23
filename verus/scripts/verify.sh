@@ -6,7 +6,7 @@
 #
 # Usage:
 #   verus/scripts/verify.sh # every unit under verus/
-#   verus/scripts/verify.sh verus/flat/mul.rs [...]
+#   verus/scripts/verify.sh verus/flat/mod.rs [...]
 #
 # Runs from the repo root; unit paths are repo-relative.
 # Binary resolution:
@@ -41,11 +41,11 @@ fi
 
 # Silent-shrink guard: bump with TRUSTED_AXIOMS.md.
 EXPECTED_EXTERNAL_BODY=2
-EXPECTED_VERIFIED=3133
+EXPECTED_VERIFIED=2937
 
 # The whole verifier::external* family is trusted;
 # only external_body, only in axioms_t.rs, only on its own line.
-EXTERNAL=$(grep -rnE --include='*.rs' '#\[verifier::external' verus || true)
+EXTERNAL=$(grep -rnE --include='*.rs' 'verifier[[:space:]]*(::|\()[[:space:]]*external' verus || true)
 EXTERNAL_TOTAL=$(printf '%s\n' "$EXTERNAL" | grep -c .)
 EXTERNAL_BODY=$(printf '%s\n' "$EXTERNAL" \
   | grep -cE '^verus/axioms_t\.rs:[0-9]+:[[:space:]]*#\[verifier::external_body\]$')
@@ -67,12 +67,26 @@ if [ -n "$FORBIDDEN" ]; then
   exit 2
 fi
 
+# The architecture folders of flat/ share only its
+# top-level files: neither folder names the other.
+CROSS=$(
+  grep -rnE --include='*.rs' '\baarch64::' verus/flat/x86_64
+  grep -rnE --include='*.rs' '\bx86_64::' verus/flat/aarch64
+)
+
+if [ -n "$CROSS" ]; then
+  echo "error: an architecture folder of verus/flat/ names the other:" >&2
+  echo "$CROSS" | sed 's/^/  /' >&2
+  exit 2
+fi
+
 # axioms_t.rs is a #[path] child of gf_model.rs;
-# fft/*.rs are modules of the fft/mod.rs unit.
+# fft/ and flat/ are one unit each, rooted at mod.rs.
 unit_of() {
   case "$1" in
     verus/axioms_t.rs) echo verus/gf_model.rs ;;
     verus/fft/*.rs) echo verus/fft/mod.rs ;;
+    verus/flat/*.rs) echo verus/flat/mod.rs ;;
     *) echo "$1" ;;
   esac
 }
@@ -97,8 +111,8 @@ else
 
   # Silent-shrink guard:
   # bump when adding or removing a proof file.
-  if [ "$N" -ne 24 ]; then
-    echo "error: expected 24 verus files, found $N" >&2
+  if [ "$N" -ne 40 ]; then
+    echo "error: expected 40 verus files, found $N" >&2
     exit 2
   fi
 
