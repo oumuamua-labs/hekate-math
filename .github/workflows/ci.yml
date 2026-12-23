@@ -15,25 +15,63 @@ jobs:
             lane: pmull
             rustflags: "-C target-feature=+aes"
             features: "--all-features"
+            kernels: "pmull"
           - os: ubuntu-24.04-arm
             lane: pmull-ct
             rustflags: "-C target-feature=+aes"
             features: ""
+            kernels: "pmull"
           - os: ubuntu-24.04-arm
             lane: fallback
             rustflags: ""
             features: "--all-features"
+            kernels: ""
           - os: ubuntu-24.04
             lane: x86
             rustflags: ""
             features: "--all-features"
+            kernels: ""
           - os: ubuntu-24.04
             lane: x86-ct
             rustflags: ""
             features: ""
+            kernels: ""
+          - os: ubuntu-24.04
+            lane: pclmul
+            rustflags: "-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
+            features: "--all-features"
+            kernels: "pclmul"
+          - os: ubuntu-24.04
+            lane: pclmul-ct
+            rustflags: "-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
+            features: ""
+            kernels: "pclmul"
+          - os: ubuntu-24.04
+            lane: pclmul-sse-ct
+            rustflags: "-C target-feature=+pclmulqdq,+sse4.1"
+            features: ""
+            kernels: "pclmul"
+          - os: ubuntu-24.04
+            lane: avx512
+            rustflags: "-C target-cpu=icelake-server"
+            features: "--all-features"
+            kernels: "avx512,pclmul"
+            emulate: icx
+            older: hsw
+            newest: future
+          - os: ubuntu-24.04
+            lane: avx512-ct
+            rustflags: "-C target-cpu=icelake-server"
+            features: ""
+            kernels: "avx512,pclmul"
+            emulate: icx
+            older: hsw
+            newest: future
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
+      SDE_SHA512: 9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43
     steps:
       - uses: actions/checkout@v5
 
@@ -45,6 +83,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.lane }}
+          cache-directories: ${{ matrix.emulate && '~/sde-kit' || '' }}
+
+      # Hosted runners do not all have AVX-512. The avx512 lanes build
+      # for the target triple, which keeps RUSTFLAGS off build scripts
+      # and proc macros, and run target code under Intel SDE.
+      - name: Install Intel SDE
+        if: matrix.emulate
+        run: |
+          mkdir -p "$HOME/sde-kit" "$HOME/sde"
+          [ -f "$HOME/sde-kit/sde.tar.xz" ] || curl -fsSL -o "$HOME/sde-kit/sde.tar.xz" "$SDE_URL"
+          echo "$SDE_SHA512  $HOME/sde-kit/sde.tar.xz" | sha512sum -c -
+          tar -xJf "$HOME/sde-kit/sde.tar.xz" --strip-components=1 -C "$HOME/sde"
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          echo "CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$HOME/sde/sde64 -${{ matrix.emulate }} --" >> "$GITHUB_ENV"
+
+      - name: Runner CPU has the lane's features
+        if: startsWith(matrix.lane, 'pclmul')
+        run: |
+          flags=$(grep -m1 '^flags' /proc/cpuinfo)
+          for f in pclmulqdq sse4_1 avx2 bmi1 bmi2 fma f16c movbe abm; do
+            grep -qw "$f" <<< "$flags" || { echo "runner CPU lacks $f"; exit 1; }
+          done
 
       - name: Rustfmt
         run: cargo fmt --all --check
@@ -52,21 +113,47 @@ jobs:
       - name: Clippy
         run: cargo clippy ${{ matrix.features }} --all-targets -- -D warnings
 
-      - name: Assert PMULL path is live
-        if: startsWith(matrix.lane, 'pmull')
-        run: cargo rustc --release -- --print cfg | grep -qx pmull
-
-      - name: Assert PMULL path is off
-        if: ${{ !startsWith(matrix.lane, 'pmull') }}
+      - name: Assert the kernel cfgs
         run: |
           cfg=$(cargo rustc --release -- --print cfg)
-          ! grep -qx pmull <<< "$cfg"
+          got=$({ grep -xE 'pmull|pclmul|avx512' <<< "$cfg" || true; } | sort | paste -sd, -)
+          echo "kernel cfgs: '$got', lane expects '${{ matrix.kernels }}'"
+          test "$got" = "${{ matrix.kernels }}"
 
       - name: Build no_std
-        run: cargo build --no-default-features
+        run: |
+          cargo build --no-default-features
+          cargo test --no-default-features --lib --no-run
 
       - name: Run Tests
+        if: ${{ !matrix.emulate }}
         run: cargo test ${{ matrix.features }} --release
+
+      # Emulation multiplies run time, and the tests named 16_exhaustive
+      # are five sweeps of 2^32 operand pairs and one lift check. The
+      # other lanes run them; mul_16_sampled_rows samples three here.
+      - name: Run Tests under the emulator
+        if: matrix.emulate
+        run: cargo test ${{ matrix.features }} --release -- --skip 16_exhaustive
+
+      # libtest exits 0 when a filter matches no test; each step needs one pass.
+      - name: cpu_supported() rejects an older CPU
+        if: matrix.older
+        run: |
+          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 -${{ matrix.older }} --" \
+            cargo test ${{ matrix.features }} --release --lib -- --ignored --exact cpu::tests::older_cpu_rejected) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q 'test result: ok. 1 passed' <<< "$out"
+
+      - name: cpu_supported() rows match std on the newest CPU
+        if: matrix.newest
+        run: |
+          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 -${{ matrix.newest }} --" \
+            cargo test ${{ matrix.features }} --release --lib -- --exact cpu::cpuid::tests::rows_match_std) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q 'test result: ok. 1 passed' <<< "$out"
 
       - name: Install cargo-audit and cargo-deny
         if: matrix.lane == 'pmull'
