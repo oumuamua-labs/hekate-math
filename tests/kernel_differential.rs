@@ -18,13 +18,13 @@
 //! Differential tie for the flat-path kernels: multiplies,
 //! packed kernels, and batch promotes against references that
 //! share no code with them. The `verus/` proofs model the ISA;
-//! this suite is what ties that model to real silicon.
+//! this suite runs the kernels on a CPU, or under Intel SDE.
 //! Exhaustive where cheaply total (8/16-bit pairs, single-bit
 //! products, nibble bases). Heavy cases are release-only.
 
 use hekate_math::{
     Bit, Block8, Block16, Block32, Block64, Block128, Block256, Flat, FlatPromote, HardwareField,
-    PackableField, PackedFlat,
+    PackableField, PackedFlat, TowerField,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -40,8 +40,8 @@ use gf_oracle::schoolbook16;
 
 // ============================================================
 // Soft flat oracle: shift-and-xor carry-less multiply, then
-// top-down reduction mod x^k + poly. Plain Rust, no NEON, no
-// production code — an independent transcription of gf_model's
+// top-down reduction mod x^k + poly. Plain Rust, no SIMD, no
+// production code: an independent transcription of gf_model's
 // gf_mul = pmod(clmul(a, b), modulus(k)).
 // ============================================================
 
@@ -99,6 +99,17 @@ fn gf_soft128(a: u128, b: u128) -> u128 {
     gf_soft(a, b, 128, 0x87)
 }
 
+fn gf_soft256(a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
+    const TAU: u128 = 0x6634_0c45_203f_e368_5d08_f8c2_4833_4a81;
+
+    let hh = gf_soft128(a[1], b[1]);
+
+    [
+        gf_soft128(a[0], b[0]) ^ gf_soft128(hh, TAU),
+        gf_soft128(a[0], b[1]) ^ gf_soft128(a[1], b[0]) ^ hh,
+    ]
+}
+
 // Wrong-oracle guard: FIPS-197 §4.2 pins the 8-bit field;
 // x^k mod (x^k + poly) = poly pins every reduction width.
 #[test]
@@ -117,6 +128,12 @@ fn soft_oracle_pins() {
         assert_eq!(gf_soft128(x, 1), x);
         assert_eq!(gf_soft128(1, x), x);
     }
+
+    assert_eq!(
+        gf_soft256([0, 1], [0, 1]),
+        [Block128::EXTENSION_TAU.to_hardware().into_raw().0, 1],
+        "X^2 = X + TAU, TAU the flat image of the tower constant",
+    );
 }
 
 // Per-chunk seeded streams
@@ -280,7 +297,18 @@ fn flat_single_bit_exhaustive_32_64_128() {
 
 // Random sampling does not reach the fold chain's carry lanes.
 #[test]
-fn flat_reduction_edges_64_128() {
+fn flat_reduction_edges_32_64_128() {
+    const E32: [u32; 8] = [
+        0,
+        1,
+        0x8d,
+        u32::MAX,
+        1 << 31,
+        (1 << 31) | 1,
+        u16::MAX as u32,
+        (u16::MAX as u32) << 16,
+    ];
+
     const E64: [u64; 8] = [
         0,
         1,
@@ -302,6 +330,41 @@ fn flat_reduction_edges_64_128() {
         u64::MAX as u128,
         (u64::MAX as u128) << 64,
     ];
+
+    for i in 0..8 {
+        for j in 0..8 {
+            let x: [u32; 4] = core::array::from_fn(|l| E32[(i + l) % 8]);
+            let y: [u32; 4] = core::array::from_fn(|l| E32[(j + l) % 8]);
+            let (x0, y0) = (x[0], y[0]);
+
+            let a = x.map(|v| Flat::from_raw(Block32(v)));
+            let b = y.map(|v| Flat::from_raw(Block32(v)));
+
+            assert_eq!(
+                Block32::mul_hardware(a[0], b[0]).into_raw().0,
+                gf_soft32(x0, y0),
+                "flat mul 32: {x0:#010x} * {y0:#010x}",
+            );
+
+            let pc = Block32::mul_hardware_packed(
+                <Flat<Block32> as PackableField>::pack(&a),
+                <Flat<Block32> as PackableField>::pack(&b),
+            );
+
+            let mut out = [Flat::<Block32>::default(); 4];
+            <Flat<Block32> as PackableField>::unpack(pc, &mut out);
+
+            for (l, got) in out.iter().enumerate() {
+                let (xl, yl) = (x[l], y[l]);
+
+                assert_eq!(
+                    got.into_raw().0,
+                    gf_soft32(xl, yl),
+                    "packed mul 32 lane {l}: {xl:#010x} * {yl:#010x}",
+                );
+            }
+        }
+    }
 
     for (i, &x0) in E64.iter().enumerate() {
         for (j, &y0) in E64.iter().enumerate() {
@@ -392,7 +455,94 @@ fn flat_randomized_32_64_128_vs_soft() {
 }
 
 // ============================================================
-// The commuting square on silicon:
+// Block256 flat multiply vs the soft pair oracle:
+// the scalar kernel and both packed lanes.
+// ============================================================
+
+fn check_flat_256(a: [[u128; 2]; 2], b: [[u128; 2]; 2]) {
+    let fa = a.map(|x| Flat::from_raw(Block256(x)));
+    let fb = b.map(|x| Flat::from_raw(Block256(x)));
+
+    let pc = Block256::mul_hardware_packed(
+        <Flat<Block256> as PackableField>::pack(&fa),
+        <Flat<Block256> as PackableField>::pack(&fb),
+    );
+
+    let mut out = [Flat::<Block256>::default(); 2];
+    <Flat<Block256> as PackableField>::unpack(pc, &mut out);
+
+    for l in 0..2 {
+        let want = gf_soft256(a[l], b[l]);
+
+        assert_eq!(
+            Block256::mul_hardware(fa[l], fb[l]).into_raw().0,
+            want,
+            "flat mul 256: {:#x?} * {:#x?}",
+            a[l],
+            b[l],
+        );
+        assert_eq!(
+            out[l].into_raw().0,
+            want,
+            "packed mul 256 lane {l}: {:#x?} * {:#x?}",
+            a[l],
+            b[l],
+        );
+    }
+}
+
+#[test]
+fn flat_single_bit_exhaustive_256() {
+    let bit = |i: usize| {
+        let mut x = [0u128; 2];
+        x[i / 128] = 1 << (i % 128);
+
+        x
+    };
+
+    for i in 0..256 {
+        for j in 0..256 {
+            check_flat_256([bit(i), bit(255 - i)], [bit(j), bit(255 - j)]);
+        }
+    }
+}
+
+#[test]
+fn flat_reduction_edges_256() {
+    const E: [u128; 8] = [
+        0,
+        1,
+        0x87,
+        u128::MAX,
+        1 << 127,
+        (1 << 127) | 1,
+        u64::MAX as u128,
+        (u64::MAX as u128) << 64,
+    ];
+
+    for i in 0..64 {
+        for j in 0..64 {
+            let a = [[E[i % 8], E[i / 8]], [E[7 - i % 8], E[7 - i / 8]]];
+            let b = [[E[j % 8], E[j / 8]], [E[7 - j % 8], E[7 - j / 8]]];
+
+            check_flat_256(a, b);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "heavy; release only")]
+fn flat_randomized_256_vs_soft() {
+    par_differential(50_000, 0x256f1a7, |r| {
+        let a = [[r.random(), r.random()], [r.random(), r.random()]];
+        let b = [[r.random(), r.random()], [r.random(), r.random()]];
+
+        check_flat_256(a, b);
+    });
+}
+
+// ============================================================
+// The commuting square as executed:
 // mul_flat(φa, φb) == φ(a ·tower b), oracle-side tower product
 // ============================================================
 
@@ -450,9 +600,9 @@ fn flat_vs_tower_via_phi_16_exhaustive() {
 // Packed kernels vs the scalar kernel, lane by lane
 // ============================================================
 
-// Every (a, b) pair passes through every lane position: the
-// rotation moves each pair across all 16 lanes, so a lane swap
-// or a wrong TBL half in the packed fold cannot hide.
+// Every (a, b) pair passes through every lane position:
+// the rotation moves each pair across all 16 lanes, and a lane
+// swap or a wrong table half in the packed fold cannot hide.
 #[test]
 fn packed_vs_scalar_8_exhaustive_all_lanes() {
     for rot in 0..16u16 {
@@ -567,6 +717,22 @@ fn scalar_packed_vs_scalar_16_exhaustive() {
     }
 }
 
+#[test]
+fn mul_16_sampled_rows() {
+    // The emulated CI lanes skip the 16-bit sweeps;
+    // a row of each per sampled operand runs on every lane.
+    let mut r = StdRng::seed_from_u64(0x16_5a3b);
+
+    let edges = [0u16, 1, 0x8000, 0xffff];
+    let sampled: Vec<u16> = (0..8).map(|_| r.random()).collect();
+
+    for a in edges.into_iter().chain(sampled) {
+        check_flat16(a);
+        check_packed16(a);
+        check_scalar_packed16(a);
+    }
+}
+
 fn packed_vs_scalar_random<F: HardwareField>(
     sample: impl Fn(&mut StdRng) -> F + Sync,
     batches: usize,
@@ -600,13 +766,155 @@ fn packed_vs_scalar_32_64_128_randomized() {
     packed_vs_scalar_random(|r| Block128(r.random()), 250_000, 0x128aa, "packed 128");
 }
 
+#[repr(C, align(64))]
+struct Padded<const PAD: usize> {
+    pad: [u8; PAD],
+    vals: [PackedFlat<Block128>; 3],
+}
+
+fn packed_128_at<const PAD: usize>(r: &mut StdRng) {
+    let a: [Flat<Block128>; 4] = core::array::from_fn(|_| Block128(r.random()).to_hardware());
+    let b: [Flat<Block128>; 4] = core::array::from_fn(|_| Block128(r.random()).to_hardware());
+
+    let mut held = Padded::<PAD> {
+        pad: [0; PAD],
+        vals: [
+            <Flat<Block128> as PackableField>::pack(&a),
+            <Flat<Block128> as PackableField>::pack(&b),
+            PackedFlat::default(),
+        ],
+    };
+
+    let held = core::hint::black_box(&mut held);
+
+    assert_eq!(held.vals.as_ptr() as usize % 64, PAD);
+
+    held.vals[2] = Block128::mul_hardware_packed(held.vals[0], held.vals[1]);
+
+    let mut product = [Flat::<Block128>::default(); 4];
+    <Flat<Block128> as PackableField>::unpack(held.vals[2], &mut product);
+
+    held.vals[2] = Block128::add_hardware_packed(held.vals[0], held.vals[1]);
+
+    let mut sum = [Flat::<Block128>::default(); 4];
+    <Flat<Block128> as PackableField>::unpack(held.vals[2], &mut sum);
+
+    for l in 0..4 {
+        assert_eq!(
+            product[l],
+            Block128::mul_hardware(a[l], b[l]),
+            "packed 128 mul at {PAD} mod 64, lane {l}"
+        );
+        assert_eq!(
+            sum[l],
+            Block128::add_hardware(a[l], b[l]),
+            "packed 128 add at {PAD} mod 64, lane {l}"
+        );
+    }
+}
+
+#[test]
+fn packed_128_both_alignments() {
+    // PackedBlock128 is align(32) and its AVX-512 kernels move
+    // 64 bytes: an aligned move faults on a value at 32 mod 64.
+    let mut r = StdRng::seed_from_u64(0x128a119);
+    for _ in 0..1_000 {
+        packed_128_at::<0>(&mut r);
+        packed_128_at::<32>(&mut r);
+    }
+}
+
+// ============================================================
+// Flat adds vs the XOR of the raw bits, lane by lane
+// ============================================================
+
+fn flat_add_lanes<F: HardwareField>(
+    sample: impl Fn(&mut StdRng) -> F,
+    xor: impl Fn(F, F) -> F,
+    seed: u64,
+    label: &str,
+) {
+    let w = <Flat<F> as PackableField>::WIDTH;
+    let mut r = StdRng::seed_from_u64(seed);
+
+    for _ in 0..1024 {
+        let a: Vec<Flat<F>> = (0..w).map(|_| Flat::from_raw(sample(&mut r))).collect();
+        let b: Vec<Flat<F>> = (0..w).map(|_| Flat::from_raw(sample(&mut r))).collect();
+
+        let sum = F::add_hardware_packed(
+            <Flat<F> as PackableField>::pack(&a),
+            <Flat<F> as PackableField>::pack(&b),
+        );
+
+        let mut out = vec![Flat::<F>::default(); w];
+        <Flat<F> as PackableField>::unpack(sum, &mut out);
+
+        for l in 0..w {
+            let want = xor(a[l].into_raw(), b[l].into_raw());
+
+            assert_eq!(
+                F::add_hardware(a[l], b[l]).into_raw(),
+                want,
+                "{label}: scalar"
+            );
+            assert_eq!(out[l].into_raw(), want, "{label}: lane {l}");
+        }
+    }
+}
+
+#[test]
+fn flat_add_is_xor() {
+    flat_add_lanes(
+        |r| Bit::new(r.random::<u8>() & 1),
+        |a, b| Bit::new(u8::from(a != b)),
+        0x01add,
+        "add 1",
+    );
+    flat_add_lanes(
+        |r| Block8(r.random()),
+        |a, b| Block8(a.0 ^ b.0),
+        0x08add,
+        "add 8",
+    );
+    flat_add_lanes(
+        |r| Block16(r.random()),
+        |a, b| Block16(a.0 ^ b.0),
+        0x16add,
+        "add 16",
+    );
+    flat_add_lanes(
+        |r| Block32(r.random()),
+        |a, b| Block32(a.0 ^ b.0),
+        0x32add,
+        "add 32",
+    );
+    flat_add_lanes(
+        |r| Block64(r.random()),
+        |a, b| Block64(a.0 ^ b.0),
+        0x64add,
+        "add 64",
+    );
+    flat_add_lanes(
+        |r| Block128(r.random()),
+        |a, b| Block128(a.0 ^ b.0),
+        0x128add,
+        "add 128",
+    );
+    flat_add_lanes(
+        |r| Block256([r.random(), r.random()]),
+        |a, b| Block256([a.0[0] ^ b.0[0], a.0[1] ^ b.0[1]]),
+        0x256add,
+        "add 256",
+    );
+}
+
 // ============================================================
 // Batch promotes vs the scalar promote, lane by lane.
 //
-// The batch kernel is a fixed-dataflow GF(2)-linear map (TBL
-// nibble lookups XORed, then a constant TRN transpose): its
+// The batch kernel is a fixed-dataflow GF(2)-linear map (table
+// nibble lookups XORed, then a constant byte transpose): its
 // dataflow does not depend on input values, routing errors
-// (a wrong table index, a swapped TRN pair) are input-oblivious
+// (a wrong table index, a swapped row pair) are input-oblivious
 // and single-nibble coverage at every lane position exercises
 // every wire. Random batches cover the XOR-combine.
 // ============================================================
@@ -616,13 +924,15 @@ where
     Src: HardwareField,
     Block128: FlatPromote<Src>,
 {
-    for lane in 0..16 {
+    // 80 = 64 + 16: one chunk of each kernel width under
+    // `avx512`, five 16-element chunks under the other kernels.
+    for lane in 0..80 {
         for pos in 0..NIBBLES {
             for v in 1u8..16 {
-                let mut input = [Flat::<Src>::default(); 16];
-                input[lane] = make(v, pos).to_hardware();
+                let mut input = [Flat::<Src>::default(); 80];
+                input[lane] = Flat::from_raw(make(v, pos));
 
-                let mut out = [Flat::<Block128>::default(); 16];
+                let mut out = [Flat::<Block128>::default(); 80];
                 <Block128 as FlatPromote<Src>>::promote_flat_batch(&input, &mut out);
 
                 for (l, got) in out.iter().enumerate() {
@@ -644,11 +954,12 @@ where
 {
     let mut r = StdRng::seed_from_u64(seed);
 
-    // Length 40 = two NEON chunks of 16 + a scalar tail of 8.
+    // 104 = 64 + 16 + 16 + 8 under `avx512` and 6 * 16 + 8 under
+    // the other kernels: every chunk width and a scalar tail.
     for _ in 0..2_000 {
-        let input: Vec<Flat<Src>> = (0..40).map(|_| sample(&mut r).to_hardware()).collect();
-        let mut out = vec![Flat::<Block128>::default(); 40];
+        let input: Vec<Flat<Src>> = (0..104).map(|_| sample(&mut r).to_hardware()).collect();
 
+        let mut out = vec![Flat::<Block128>::default(); 104];
         <Block128 as FlatPromote<Src>>::promote_flat_batch(&input, &mut out);
 
         for (l, got) in out.iter().enumerate() {
@@ -657,6 +968,94 @@ where
                 <Block128 as FlatPromote<Src>>::promote_flat(input[l]),
                 "{label}: random batch, lane {l}",
             );
+        }
+    }
+}
+
+fn promote_any_length<Src>(sample: impl Fn(&mut StdRng) -> Src, seed: u64, label: &str)
+where
+    Src: HardwareField,
+    Block128: FlatPromote<Src>,
+{
+    let mut r = StdRng::seed_from_u64(seed);
+    let guard = Flat::from_raw(Block128(u128::MAX));
+
+    for len in 0..=130 {
+        let input: Vec<Flat<Src>> = (0..len + 3).map(|_| sample(&mut r).to_hardware()).collect();
+
+        let mut short_input = vec![guard; len + 3];
+        <Block128 as FlatPromote<Src>>::promote_flat_batch(&input[..len], &mut short_input);
+
+        let mut short_output = vec![guard; len + 3];
+        <Block128 as FlatPromote<Src>>::promote_flat_batch(&input, &mut short_output[..len]);
+
+        for l in 0..len {
+            let want = <Block128 as FlatPromote<Src>>::promote_flat(input[l]);
+
+            assert_eq!(
+                short_input[l], want,
+                "{label}: len={len} lane={l}, short input"
+            );
+            assert_eq!(
+                short_output[l], want,
+                "{label}: len={len} lane={l}, short output"
+            );
+        }
+
+        assert!(
+            short_input[len..].iter().all(|v| *v == guard),
+            "{label}: len={len} wrote past the input length",
+        );
+        assert!(
+            short_output[len..].iter().all(|v| *v == guard),
+            "{label}: len={len} wrote past the output length",
+        );
+    }
+}
+
+fn skip_to_mod64<T>(buf: &[T], want: usize) -> usize {
+    let skip = (want + 64 - buf.as_ptr() as usize % 64) % 64 / size_of::<T>();
+
+    assert_eq!(buf[skip..].as_ptr() as usize % 64, want);
+
+    skip
+}
+
+fn promote_at_offsets<Src>(sample: impl Fn(&mut StdRng) -> Src, seed: u64, label: &str)
+where
+    Src: HardwareField,
+    Block128: FlatPromote<Src>,
+{
+    const LEN: usize = 64 + 64 + 16 + 6;
+
+    let mut r = StdRng::seed_from_u64(seed);
+    let input: Vec<Flat<Src>> = (0..LEN + 64)
+        .map(|_| sample(&mut r).to_hardware())
+        .collect();
+
+    let mut out = vec![Flat::<Block128>::default(); LEN + 4];
+
+    // Input slices are aligned to their element and outputs to 16.
+    // An aligned move wider than that faults at one of these offsets.
+    for in_at in [0, size_of::<Flat<Src>>(), 32] {
+        for out_at in [0, 16, 32, 48] {
+            let i = skip_to_mod64(&input, in_at);
+            let o = skip_to_mod64(&out, out_at);
+
+            out.fill(Flat::default());
+
+            <Block128 as FlatPromote<Src>>::promote_flat_batch(
+                &input[i..i + LEN],
+                &mut out[o..o + LEN],
+            );
+
+            for l in 0..LEN {
+                assert_eq!(
+                    out[o + l],
+                    <Block128 as FlatPromote<Src>>::promote_flat(input[i + l]),
+                    "{label}: input at {in_at}, output at {out_at} mod 64, lane {l}",
+                );
+            }
         }
     }
 }
@@ -694,16 +1093,31 @@ fn promote_batch_64_to_128_basis_exhaustive() {
     promote_random_batches(|r| Block64(r.random()), 0x64128, "promote 64->128");
 }
 
+#[test]
+fn promote_batch_any_length() {
+    promote_any_length(|r| Block8(r.random()), 0x08a11, "promote 8->128");
+    promote_any_length(|r| Block16(r.random()), 0x16a11, "promote 16->128");
+    promote_any_length(|r| Block32(r.random()), 0x32a11, "promote 32->128");
+    promote_any_length(|r| Block64(r.random()), 0x64a11, "promote 64->128");
+}
+
+#[test]
+fn promote_batch_buffer_offsets() {
+    promote_at_offsets(|r| Block8(r.random()), 0x080ff, "promote 8->128");
+    promote_at_offsets(|r| Block16(r.random()), 0x160ff, "promote 16->128");
+    promote_at_offsets(|r| Block32(r.random()), 0x320ff, "promote 32->128");
+    promote_at_offsets(|r| Block64(r.random()), 0x640ff, "promote 64->128");
+}
+
 // Block256 promotes delegate to the 128 kernels plus a zero
 // high half; check the delegation and chunking plumbing.
 #[test]
 fn promote_to_256_batch_vs_scalar() {
     let mut r = StdRng::seed_from_u64(0x256);
-
     for _ in 0..500 {
-        let input: Vec<Flat<Block8>> = (0..40).map(|_| Block8(r.random()).to_hardware()).collect();
-        let mut out = vec![Flat::<Block256>::default(); 40];
+        let input: Vec<Flat<Block8>> = (0..104).map(|_| Block8(r.random()).to_hardware()).collect();
 
+        let mut out = vec![Flat::<Block256>::default(); 104];
         <Block256 as FlatPromote<Block8>>::promote_flat_batch(&input, &mut out);
 
         for (l, got) in out.iter().enumerate() {
