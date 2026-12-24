@@ -15,8 +15,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! GF(2^128) as `Block64[X] / (X^2 + X + τ)`, its flat basis
-//! modulo x^128 + x^7 + x^2 + x + 1, and the aarch64 NEON kernels.
+//! GF(2^128) as `Block64[X] / (X^2 + X + τ)`, its flat basis modulo
+//! x^128 + x^7 + x^2 + x + 1, and the aarch64 and x86_64 kernels.
 
 use crate::algebra::impl_binary_field_extras;
 use crate::hardware::lanes_from_bits;
@@ -123,12 +123,12 @@ impl Mul for Block128 {
 
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        #[cfg(all(pmull, feature = "table-math"))]
+        #[cfg(all(clmul, feature = "table-math"))]
         {
             mul_iso_128(self, rhs)
         }
 
-        #[cfg(not(all(pmull, feature = "table-math")))]
+        #[cfg(not(all(clmul, feature = "table-math")))]
         {
             let (a0, a1) = self.split();
             let (b0, b1) = rhs.split();
@@ -457,7 +457,12 @@ impl HardwareField for Block128 {
             Flat::from_raw(neon::add_flat_128(lhs, rhs))
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(pclmul)]
+        {
+            Flat::from_raw(x86::add_flat_128(lhs, rhs))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", pclmul)))]
         {
             Flat::from_raw(lhs + rhs)
         }
@@ -473,7 +478,12 @@ impl HardwareField for Block128 {
             PackedFlat::from_raw(neon::add_packed_128(lhs, rhs))
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(pclmul)]
+        {
+            PackedFlat::from_raw(x86::add_packed_128(lhs, rhs))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", pclmul)))]
         {
             PackedFlat::from_raw(lhs + rhs)
         }
@@ -489,7 +499,12 @@ impl HardwareField for Block128 {
             Flat::from_raw(neon::mul_flat_128(lhs, rhs))
         }
 
-        #[cfg(not(pmull))]
+        #[cfg(pclmul)]
+        {
+            Flat::from_raw(x86::mul_flat_128(lhs, rhs))
+        }
+
+        #[cfg(not(clmul))]
         {
             let a_tower = Self::from_hardware(Flat::from_raw(lhs));
             let b_tower = Self::from_hardware(Flat::from_raw(rhs));
@@ -513,7 +528,22 @@ impl HardwareField for Block128 {
             PackedFlat::from_raw(PackedBlock128(res))
         }
 
-        #[cfg(not(pmull))]
+        #[cfg(all(pclmul, not(avx512)))]
+        {
+            let mut res = [Block128::ZERO; PACKED_WIDTH_128];
+            for ((out, l), r) in res.iter_mut().zip(lhs.0.iter()).zip(rhs.0.iter()) {
+                *out = x86::mul_flat_128(*l, *r);
+            }
+
+            PackedFlat::from_raw(PackedBlock128(res))
+        }
+
+        #[cfg(avx512)]
+        {
+            PackedFlat::from_raw(x86::mul_flat_packed_128(lhs, rhs))
+        }
+
+        #[cfg(not(clmul))]
         {
             let mut l = [Self::ZERO; <Self as PackableField>::WIDTH];
             let mut r = [Self::ZERO; <Self as PackableField>::WIDTH];
@@ -574,9 +604,21 @@ impl FlatPromote<Block8> for Block128 {
         )))
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", pclmul))]
     fn promote_flat_batch(input: &[Flat<Block8>], output: &mut [Flat<Self>]) {
-        promote_batch_neon(input, output, neon::promote_batch_8_to_128);
+        #[cfg(target_arch = "aarch64")]
+        promote_chunked(input, output, neon::promote_batch_8_to_128);
+
+        #[cfg(all(pclmul, not(avx512)))]
+        promote_chunked(input, output, x86::promote_batch_8_to_128);
+
+        #[cfg(avx512)]
+        promote_chunked_x4(
+            input,
+            output,
+            x86::promote_batch_8_to_128x4,
+            x86::promote_batch_8_to_128,
+        );
     }
 }
 
@@ -590,9 +632,21 @@ impl FlatPromote<Block16> for Block128 {
         )))
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", pclmul))]
     fn promote_flat_batch(input: &[Flat<Block16>], output: &mut [Flat<Self>]) {
-        promote_batch_neon(input, output, neon::promote_batch_16_to_128);
+        #[cfg(target_arch = "aarch64")]
+        promote_chunked(input, output, neon::promote_batch_16_to_128);
+
+        #[cfg(all(pclmul, not(avx512)))]
+        promote_chunked(input, output, x86::promote_batch_16_to_128);
+
+        #[cfg(avx512)]
+        promote_chunked_x4(
+            input,
+            output,
+            x86::promote_batch_16_to_128x4,
+            x86::promote_batch_16_to_128,
+        );
     }
 }
 
@@ -606,9 +660,21 @@ impl FlatPromote<Block32> for Block128 {
         )))
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", pclmul))]
     fn promote_flat_batch(input: &[Flat<Block32>], output: &mut [Flat<Self>]) {
-        promote_batch_neon(input, output, neon::promote_batch_32_to_128);
+        #[cfg(target_arch = "aarch64")]
+        promote_chunked(input, output, neon::promote_batch_32_to_128);
+
+        #[cfg(all(pclmul, not(avx512)))]
+        promote_chunked(input, output, x86::promote_batch_32_to_128);
+
+        #[cfg(avx512)]
+        promote_chunked_x4(
+            input,
+            output,
+            x86::promote_batch_32_to_128x4,
+            x86::promote_batch_32_to_128,
+        );
     }
 }
 
@@ -622,9 +688,21 @@ impl FlatPromote<Block64> for Block128 {
         )))
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", pclmul))]
     fn promote_flat_batch(input: &[Flat<Block64>], output: &mut [Flat<Self>]) {
-        promote_batch_neon(input, output, neon::promote_batch_64_to_128);
+        #[cfg(target_arch = "aarch64")]
+        promote_chunked(input, output, neon::promote_batch_64_to_128);
+
+        #[cfg(all(pclmul, not(avx512)))]
+        promote_chunked(input, output, x86::promote_batch_64_to_128);
+
+        #[cfg(avx512)]
+        promote_chunked_x4(
+            input,
+            output,
+            x86::promote_batch_64_to_128x4,
+            x86::promote_batch_64_to_128,
+        );
     }
 }
 
@@ -705,14 +783,19 @@ impl_binary_field_extras!(
 // UTILS
 // ===========================================
 
-/// Returns `a * b` through the flat basis, φ⁻¹(φ(a) · φ(b)), with
-/// the PMULL kernel; aarch64 with the `aes` target feature only.
-#[cfg(pmull)]
+/// Returns `a * b` through the flat basis, φ⁻¹(φ(a) · φ(b)). Built
+/// with `aes` on aarch64, with `pclmulqdq` and `sse4.1` on x86_64.
+#[cfg(clmul)]
 #[inline(always)]
 pub fn mul_iso_128(a: Block128, b: Block128) -> Block128 {
     let a_flat = a.to_hardware();
     let b_flat = b.to_hardware();
+
+    #[cfg(pmull)]
     let c_flat = Flat::from_raw(neon::mul_flat_128(a_flat.into_raw(), b_flat.into_raw()));
+
+    #[cfg(pclmul)]
+    let c_flat = Flat::from_raw(x86::mul_flat_128(a_flat.into_raw(), b_flat.into_raw()));
 
     c_flat.to_tower()
 }
@@ -779,9 +862,9 @@ fn lift_ct<const N: usize>(x: u64, basis: &'static [u128; N]) -> u128 {
     acc
 }
 
-#[cfg(all(target_arch = "aarch64", not(feature = "table-math")))]
+#[cfg(all(any(target_arch = "aarch64", pclmul), not(feature = "table-math")))]
 #[inline(always)]
-fn promote_batch_neon<Src>(
+fn promote_chunked<Src>(
     input: &[Flat<Src>],
     output: &mut [Flat<Block128>],
     kernel: unsafe fn(*const u8, *mut u128),
@@ -809,6 +892,37 @@ fn promote_batch_neon<Src>(
     for i in full * 16..n {
         output[i] = <Block128 as FlatPromote<Src>>::promote_flat(input[i]);
     }
+}
+
+#[cfg(all(avx512, not(feature = "table-math")))]
+#[inline(always)]
+fn promote_chunked_x4<Src>(
+    input: &[Flat<Src>],
+    output: &mut [Flat<Block128>],
+    wide: unsafe fn(*const u8, *mut u128),
+    kernel: unsafe fn(*const u8, *mut u128),
+) where
+    Src: HardwareField,
+    Block128: FlatPromote<Src>,
+{
+    let n = input.len().min(output.len());
+    let full = n / 64;
+
+    for chunk in 0..full {
+        let i = chunk * 64;
+
+        // SAFETY:
+        // i + 64 <= n <= both lengths; `wide` reads 64 `Src`
+        // from `input[i..]` and writes 64 to `output[i..]`.
+        unsafe {
+            wide(
+                input.as_ptr().add(i).cast::<u8>(),
+                output.as_mut_ptr().add(i).cast::<u128>(),
+            );
+        }
+    }
+
+    promote_chunked(&input[full * 64..n], &mut output[full * 64..n], kernel);
 }
 
 // ===========================================
@@ -1243,6 +1357,906 @@ mod neon {
     }
 }
 
+#[cfg(pclmul)]
+mod x86 {
+    use super::*;
+    #[cfg(avx512)]
+    use crate::x86_64::mul::mul_flat_128x4;
+    #[cfg(not(feature = "table-math"))]
+    use crate::x86_64::transpose::transpose_16x16;
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    use crate::x86_64::transpose::transpose_16x16x4;
+    use core::arch::x86_64::*;
+    use core::mem::transmute;
+
+    const _: () = assert!(constants::POLY_128 == 0x87, "verus twins hardcode R = 0x87");
+
+    #[cfg(not(avx512))]
+    #[inline(always)]
+    pub fn add_packed_128(lhs: PackedBlock128, rhs: PackedBlock128) -> PackedBlock128 {
+        // SAFETY:
+        // PackedBlock128 and [__m128i; 4] are 64 bytes, every pattern valid.
+        unsafe {
+            let l: [__m128i; 4] = transmute(lhs.0);
+            let r: [__m128i; 4] = transmute(rhs.0);
+
+            let res = [
+                _mm_xor_si128(l[0], r[0]),
+                _mm_xor_si128(l[1], r[1]),
+                _mm_xor_si128(l[2], r[2]),
+                _mm_xor_si128(l[3], r[3]),
+            ];
+
+            transmute(res)
+        }
+    }
+
+    #[cfg(avx512)]
+    #[inline(always)]
+    pub fn add_packed_128(lhs: PackedBlock128, rhs: PackedBlock128) -> PackedBlock128 {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f;
+        // PackedBlock128 and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let l: __m512i = transmute(lhs.0);
+            let r: __m512i = transmute(rhs.0);
+
+            transmute(_mm512_xor_si512(l, r))
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_flat_128(a: Block128, b: Block128) -> Block128 {
+        // SAFETY:
+        // u128 and __m128i are 16 bytes, every pattern valid.
+        unsafe {
+            // pxor, not u128 ^:
+            // stays in the mul kernel's register file.
+            let l: __m128i = transmute(a.0);
+            let r: __m128i = transmute(b.0);
+
+            Block128(transmute::<__m128i, u128>(_mm_xor_si128(l, r)))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_flat_128(a: Block128, b: Block128) -> Block128 {
+        // SAFETY:
+        // cfg(pclmul) builds enable pclmulqdq and sse4.1;
+        // u128 and __m128i are 16 bytes, every pattern valid.
+        unsafe {
+            let a: __m128i = transmute(a.0);
+            let b: __m128i = transmute(b.0);
+
+            let d0 = _mm_clmulepi64_si128::<0x00>(a, b);
+            let d2 = _mm_clmulepi64_si128::<0x11>(a, b);
+
+            // Karatsuba, not schoolbook: on Intel PCLMULQDQ has
+            // one port, an xmm shuffle two from Ice Lake on.
+            let a_sum = _mm_xor_si128(a, _mm_srli_si128::<8>(a));
+            let b_sum = _mm_xor_si128(b, _mm_srli_si128::<8>(b));
+
+            let m = _mm_clmulepi64_si128::<0x00>(a_sum, b_sum);
+
+            // Fold by R ^ 1 through one qword swap in place of two
+            // byte shifts: the 1 cancels hi(d2) in v and lo(v) in res.
+            let k = _mm_cvtsi64_si128((constants::POLY_128 ^ 1) as i64);
+
+            let top = _mm_clmulepi64_si128::<0x01>(d2, k);
+            let u = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(m, d0), d2), top);
+
+            let v = _mm_xor_si128(d2, _mm_shuffle_epi32::<0x4e>(u));
+            let low = _mm_clmulepi64_si128::<0x00>(v, k);
+
+            let res = _mm_xor_si128(_mm_xor_si128(d0, v), low);
+
+            Block128(transmute::<__m128i, u128>(res))
+        }
+    }
+
+    #[cfg(avx512)]
+    #[inline(always)]
+    pub fn mul_flat_packed_128(lhs: PackedBlock128, rhs: PackedBlock128) -> PackedBlock128 {
+        // SAFETY:
+        // PackedBlock128 and __m512i are 64 bytes, every pattern valid.
+        unsafe {
+            let l: __m512i = transmute(lhs.0);
+            let r: __m512i = transmute(rhs.0);
+
+            transmute(mul_flat_128x4(l, r))
+        }
+    }
+
+    /// CT packed promote:
+    /// 16 × Block8 -> 16 × Block128 via nibble decomposition.
+    ///
+    /// # Safety
+    /// `input` must be readable for 16 `u8`,
+    /// `output` writable for 16 `u128`.
+    #[cfg(not(feature = "table-math"))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_8_to_128(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(pclmul) builds enable sse4.1, which implies ssse3;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let vals = _mm_loadu_si128(input.cast());
+
+            let mask_0f: __m128i = transmute(0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128);
+            let lo_nib = _mm_and_si128(vals, mask_0f);
+            let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(vals), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m128i = transmute(constants::NIBBLE_PROMOTE_8_0_TO_128[$j]);
+                    let t1: __m128i = transmute(constants::NIBBLE_PROMOTE_8_1_TO_128[$j]);
+
+                    _mm_xor_si128(_mm_shuffle_epi8(t0, lo_nib), _mm_shuffle_epi8(t1, hi_nib))
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            let elems = transpose_16x16(&out);
+            for (i, elem) in elems.iter().enumerate() {
+                _mm_storeu_si128(output.add(i).cast(), *elem);
+            }
+        }
+    }
+
+    /// CT packed promote:
+    /// 16 × Block16 -> 16 × Block128 via nibble decomposition.
+    ///
+    /// # Safety
+    /// `input` must be readable for 16 `u16`,
+    /// `output` writable for 16 `u128`.
+    #[cfg(not(feature = "table-math"))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_16_to_128(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(pclmul) builds enable sse4.1, which implies ssse3;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm_loadu_si128(input.cast());
+            let raw1 = _mm_loadu_si128(input.add(16).cast());
+
+            let by_byte = transmute::<[u8; 16], __m128i>([
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+            ]);
+            let s0 = _mm_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm_shuffle_epi8(raw1, by_byte);
+
+            let lo_bytes = _mm_unpacklo_epi64(s0, s1);
+            let hi_bytes = _mm_unpackhi_epi64(s0, s1);
+
+            let mask_0f: __m128i = transmute(0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128);
+            let n0 = _mm_and_si128(lo_bytes, mask_0f);
+            let n1 = _mm_and_si128(_mm_srli_epi16::<4>(lo_bytes), mask_0f);
+            let n2 = _mm_and_si128(hi_bytes, mask_0f);
+            let n3 = _mm_and_si128(_mm_srli_epi16::<4>(hi_bytes), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m128i = transmute(constants::NIBBLE_PROMOTE_16_0_TO_128[$j]);
+                    let t1: __m128i = transmute(constants::NIBBLE_PROMOTE_16_1_TO_128[$j]);
+                    let t2: __m128i = transmute(constants::NIBBLE_PROMOTE_16_2_TO_128[$j]);
+                    let t3: __m128i = transmute(constants::NIBBLE_PROMOTE_16_3_TO_128[$j]);
+
+                    _mm_xor_si128(
+                        _mm_xor_si128(_mm_shuffle_epi8(t0, n0), _mm_shuffle_epi8(t1, n1)),
+                        _mm_xor_si128(_mm_shuffle_epi8(t2, n2), _mm_shuffle_epi8(t3, n3)),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            let elems = transpose_16x16(&out);
+            for (i, elem) in elems.iter().enumerate() {
+                _mm_storeu_si128(output.add(i).cast(), *elem);
+            }
+        }
+    }
+
+    /// CT packed promote:
+    /// 16 × Block32 -> 16 × Block128 via nibble decomposition.
+    ///
+    /// # Safety
+    /// `input` must be readable for 16 `u32`,
+    /// `output` writable for 16 `u128`.
+    #[cfg(not(feature = "table-math"))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_32_to_128(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(pclmul) builds enable sse4.1, which implies ssse3;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm_loadu_si128(input.cast());
+            let raw1 = _mm_loadu_si128(input.add(16).cast());
+            let raw2 = _mm_loadu_si128(input.add(32).cast());
+            let raw3 = _mm_loadu_si128(input.add(48).cast());
+
+            let by_byte = transmute::<[u8; 16], __m128i>([
+                0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+            ]);
+            let s0 = _mm_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm_shuffle_epi8(raw1, by_byte);
+            let s2 = _mm_shuffle_epi8(raw2, by_byte);
+            let s3 = _mm_shuffle_epi8(raw3, by_byte);
+
+            let a01 = _mm_unpacklo_epi32(s0, s1);
+            let a23 = _mm_unpackhi_epi32(s0, s1);
+            let b01 = _mm_unpacklo_epi32(s2, s3);
+            let b23 = _mm_unpackhi_epi32(s2, s3);
+
+            let byte0 = _mm_unpacklo_epi64(a01, b01);
+            let byte1 = _mm_unpackhi_epi64(a01, b01);
+            let byte2 = _mm_unpacklo_epi64(a23, b23);
+            let byte3 = _mm_unpackhi_epi64(a23, b23);
+
+            let mask_0f: __m128i = transmute(0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128);
+            let n0 = _mm_and_si128(byte0, mask_0f);
+            let n1 = _mm_and_si128(_mm_srli_epi16::<4>(byte0), mask_0f);
+            let n2 = _mm_and_si128(byte1, mask_0f);
+            let n3 = _mm_and_si128(_mm_srli_epi16::<4>(byte1), mask_0f);
+            let n4 = _mm_and_si128(byte2, mask_0f);
+            let n5 = _mm_and_si128(_mm_srli_epi16::<4>(byte2), mask_0f);
+            let n6 = _mm_and_si128(byte3, mask_0f);
+            let n7 = _mm_and_si128(_mm_srli_epi16::<4>(byte3), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m128i = transmute(constants::NIBBLE_PROMOTE_32_0_TO_128[$j]);
+                    let t1: __m128i = transmute(constants::NIBBLE_PROMOTE_32_1_TO_128[$j]);
+                    let t2: __m128i = transmute(constants::NIBBLE_PROMOTE_32_2_TO_128[$j]);
+                    let t3: __m128i = transmute(constants::NIBBLE_PROMOTE_32_3_TO_128[$j]);
+                    let t4: __m128i = transmute(constants::NIBBLE_PROMOTE_32_4_TO_128[$j]);
+                    let t5: __m128i = transmute(constants::NIBBLE_PROMOTE_32_5_TO_128[$j]);
+                    let t6: __m128i = transmute(constants::NIBBLE_PROMOTE_32_6_TO_128[$j]);
+                    let t7: __m128i = transmute(constants::NIBBLE_PROMOTE_32_7_TO_128[$j]);
+
+                    _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_xor_si128(_mm_shuffle_epi8(t0, n0), _mm_shuffle_epi8(t1, n1)),
+                            _mm_xor_si128(_mm_shuffle_epi8(t2, n2), _mm_shuffle_epi8(t3, n3)),
+                        ),
+                        _mm_xor_si128(
+                            _mm_xor_si128(_mm_shuffle_epi8(t4, n4), _mm_shuffle_epi8(t5, n5)),
+                            _mm_xor_si128(_mm_shuffle_epi8(t6, n6), _mm_shuffle_epi8(t7, n7)),
+                        ),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            let elems = transpose_16x16(&out);
+            for (i, elem) in elems.iter().enumerate() {
+                _mm_storeu_si128(output.add(i).cast(), *elem);
+            }
+        }
+    }
+
+    /// CT packed promote:
+    /// 16 × Block64 -> 16 × Block128 via nibble decomposition.
+    ///
+    /// # Safety
+    /// `input` must be readable for 16 `u64`,
+    /// `output` writable for 16 `u128`.
+    #[cfg(not(feature = "table-math"))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_64_to_128(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(pclmul) builds enable sse4.1, which implies ssse3;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm_loadu_si128(input.cast());
+            let raw1 = _mm_loadu_si128(input.add(16).cast());
+            let raw2 = _mm_loadu_si128(input.add(32).cast());
+            let raw3 = _mm_loadu_si128(input.add(48).cast());
+            let raw4 = _mm_loadu_si128(input.add(64).cast());
+            let raw5 = _mm_loadu_si128(input.add(80).cast());
+            let raw6 = _mm_loadu_si128(input.add(96).cast());
+            let raw7 = _mm_loadu_si128(input.add(112).cast());
+
+            let by_byte = transmute::<[u8; 16], __m128i>([
+                0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+            ]);
+            let s0 = _mm_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm_shuffle_epi8(raw1, by_byte);
+            let s2 = _mm_shuffle_epi8(raw2, by_byte);
+            let s3 = _mm_shuffle_epi8(raw3, by_byte);
+            let s4 = _mm_shuffle_epi8(raw4, by_byte);
+            let s5 = _mm_shuffle_epi8(raw5, by_byte);
+            let s6 = _mm_shuffle_epi8(raw6, by_byte);
+            let s7 = _mm_shuffle_epi8(raw7, by_byte);
+
+            let a03 = _mm_unpacklo_epi16(s0, s1);
+            let a47 = _mm_unpackhi_epi16(s0, s1);
+            let b03 = _mm_unpacklo_epi16(s2, s3);
+            let b47 = _mm_unpackhi_epi16(s2, s3);
+            let c03 = _mm_unpacklo_epi16(s4, s5);
+            let c47 = _mm_unpackhi_epi16(s4, s5);
+            let d03 = _mm_unpacklo_epi16(s6, s7);
+            let d47 = _mm_unpackhi_epi16(s6, s7);
+
+            let ab01 = _mm_unpacklo_epi32(a03, b03);
+            let ab23 = _mm_unpackhi_epi32(a03, b03);
+            let ab45 = _mm_unpacklo_epi32(a47, b47);
+            let ab67 = _mm_unpackhi_epi32(a47, b47);
+            let cd01 = _mm_unpacklo_epi32(c03, d03);
+            let cd23 = _mm_unpackhi_epi32(c03, d03);
+            let cd45 = _mm_unpacklo_epi32(c47, d47);
+            let cd67 = _mm_unpackhi_epi32(c47, d47);
+
+            let byte0 = _mm_unpacklo_epi64(ab01, cd01);
+            let byte1 = _mm_unpackhi_epi64(ab01, cd01);
+            let byte2 = _mm_unpacklo_epi64(ab23, cd23);
+            let byte3 = _mm_unpackhi_epi64(ab23, cd23);
+            let byte4 = _mm_unpacklo_epi64(ab45, cd45);
+            let byte5 = _mm_unpackhi_epi64(ab45, cd45);
+            let byte6 = _mm_unpacklo_epi64(ab67, cd67);
+            let byte7 = _mm_unpackhi_epi64(ab67, cd67);
+
+            let mask_0f: __m128i = transmute(0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128);
+            let nib = [
+                _mm_and_si128(byte0, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte0), mask_0f),
+                _mm_and_si128(byte1, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte1), mask_0f),
+                _mm_and_si128(byte2, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte2), mask_0f),
+                _mm_and_si128(byte3, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte3), mask_0f),
+                _mm_and_si128(byte4, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte4), mask_0f),
+                _mm_and_si128(byte5, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte5), mask_0f),
+                _mm_and_si128(byte6, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte6), mask_0f),
+                _mm_and_si128(byte7, mask_0f),
+                _mm_and_si128(_mm_srli_epi16::<4>(byte7), mask_0f),
+            ];
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m128i = transmute(constants::NIBBLE_PROMOTE_64_0_TO_128[$j]);
+                    let t1: __m128i = transmute(constants::NIBBLE_PROMOTE_64_1_TO_128[$j]);
+                    let t2: __m128i = transmute(constants::NIBBLE_PROMOTE_64_2_TO_128[$j]);
+                    let t3: __m128i = transmute(constants::NIBBLE_PROMOTE_64_3_TO_128[$j]);
+                    let t4: __m128i = transmute(constants::NIBBLE_PROMOTE_64_4_TO_128[$j]);
+                    let t5: __m128i = transmute(constants::NIBBLE_PROMOTE_64_5_TO_128[$j]);
+                    let t6: __m128i = transmute(constants::NIBBLE_PROMOTE_64_6_TO_128[$j]);
+                    let t7: __m128i = transmute(constants::NIBBLE_PROMOTE_64_7_TO_128[$j]);
+                    let t8: __m128i = transmute(constants::NIBBLE_PROMOTE_64_8_TO_128[$j]);
+                    let t9: __m128i = transmute(constants::NIBBLE_PROMOTE_64_9_TO_128[$j]);
+                    let t10: __m128i = transmute(constants::NIBBLE_PROMOTE_64_10_TO_128[$j]);
+                    let t11: __m128i = transmute(constants::NIBBLE_PROMOTE_64_11_TO_128[$j]);
+                    let t12: __m128i = transmute(constants::NIBBLE_PROMOTE_64_12_TO_128[$j]);
+                    let t13: __m128i = transmute(constants::NIBBLE_PROMOTE_64_13_TO_128[$j]);
+                    let t14: __m128i = transmute(constants::NIBBLE_PROMOTE_64_14_TO_128[$j]);
+                    let t15: __m128i = transmute(constants::NIBBLE_PROMOTE_64_15_TO_128[$j]);
+
+                    let l0 = _mm_shuffle_epi8(t0, nib[0]);
+                    let l1 = _mm_shuffle_epi8(t1, nib[1]);
+                    let l2 = _mm_shuffle_epi8(t2, nib[2]);
+                    let l3 = _mm_shuffle_epi8(t3, nib[3]);
+                    let l4 = _mm_shuffle_epi8(t4, nib[4]);
+                    let l5 = _mm_shuffle_epi8(t5, nib[5]);
+                    let l6 = _mm_shuffle_epi8(t6, nib[6]);
+                    let l7 = _mm_shuffle_epi8(t7, nib[7]);
+                    let l8 = _mm_shuffle_epi8(t8, nib[8]);
+                    let l9 = _mm_shuffle_epi8(t9, nib[9]);
+                    let l10 = _mm_shuffle_epi8(t10, nib[10]);
+                    let l11 = _mm_shuffle_epi8(t11, nib[11]);
+                    let l12 = _mm_shuffle_epi8(t12, nib[12]);
+                    let l13 = _mm_shuffle_epi8(t13, nib[13]);
+                    let l14 = _mm_shuffle_epi8(t14, nib[14]);
+                    let l15 = _mm_shuffle_epi8(t15, nib[15]);
+
+                    _mm_xor_si128(
+                        _mm_xor_si128(
+                            _mm_xor_si128(_mm_xor_si128(l0, l1), _mm_xor_si128(l2, l3)),
+                            _mm_xor_si128(_mm_xor_si128(l4, l5), _mm_xor_si128(l6, l7)),
+                        ),
+                        _mm_xor_si128(
+                            _mm_xor_si128(_mm_xor_si128(l8, l9), _mm_xor_si128(l10, l11)),
+                            _mm_xor_si128(_mm_xor_si128(l12, l13), _mm_xor_si128(l14, l15)),
+                        ),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            let elems = transpose_16x16(&out);
+            for (i, elem) in elems.iter().enumerate() {
+                _mm_storeu_si128(output.add(i).cast(), *elem);
+            }
+        }
+    }
+
+    /// CT packed promote:
+    /// 64 × Block8 -> 64 × Block128, the 16-element
+    /// kernel in each 128-bit lane.
+    ///
+    /// # Safety
+    /// `input` must be readable for 64 `u8`,
+    /// `output` writable for 64 `u128`.
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_8_to_128x4(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f and avx512bw;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let vals = _mm512_loadu_si512(input.cast());
+
+            let mask_0f: __m512i = transmute([0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128; 4]);
+            let lo_nib = _mm512_and_si512(vals, mask_0f);
+            let hi_nib = _mm512_and_si512(_mm512_srli_epi16::<4>(vals), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m512i = transmute([constants::NIBBLE_PROMOTE_8_0_TO_128[$j]; 4]);
+                    let t1: __m512i = transmute([constants::NIBBLE_PROMOTE_8_1_TO_128[$j]; 4]);
+
+                    _mm512_xor_si512(
+                        _mm512_shuffle_epi8(t0, lo_nib),
+                        _mm512_shuffle_epi8(t1, hi_nib),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            store_lanes(&transpose_16x16x4(&out), 16, output);
+        }
+    }
+
+    /// CT packed promote:
+    /// 64 × Block16 -> 64 × Block128, the 16-element
+    /// kernel in each 128-bit lane.
+    ///
+    /// # Safety
+    /// `input` must be readable for 64 `u16`,
+    /// `output` writable for 64 `u128`.
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_16_to_128x4(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f and avx512bw;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm512_loadu_si512(input.cast());
+            let raw1 = _mm512_loadu_si512(input.add(64).cast());
+
+            let by_byte = transmute::<[[u8; 16]; 4], __m512i>(
+                [[0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]; 4],
+            );
+            let s0 = _mm512_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm512_shuffle_epi8(raw1, by_byte);
+
+            let lo_bytes = _mm512_unpacklo_epi64(s0, s1);
+            let hi_bytes = _mm512_unpackhi_epi64(s0, s1);
+
+            let mask_0f: __m512i = transmute([0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128; 4]);
+            let n0 = _mm512_and_si512(lo_bytes, mask_0f);
+            let n1 = _mm512_and_si512(_mm512_srli_epi16::<4>(lo_bytes), mask_0f);
+            let n2 = _mm512_and_si512(hi_bytes, mask_0f);
+            let n3 = _mm512_and_si512(_mm512_srli_epi16::<4>(hi_bytes), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m512i = transmute([constants::NIBBLE_PROMOTE_16_0_TO_128[$j]; 4]);
+                    let t1: __m512i = transmute([constants::NIBBLE_PROMOTE_16_1_TO_128[$j]; 4]);
+                    let t2: __m512i = transmute([constants::NIBBLE_PROMOTE_16_2_TO_128[$j]; 4]);
+                    let t3: __m512i = transmute([constants::NIBBLE_PROMOTE_16_3_TO_128[$j]; 4]);
+
+                    _mm512_xor_si512(
+                        _mm512_xor_si512(_mm512_shuffle_epi8(t0, n0), _mm512_shuffle_epi8(t1, n1)),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(t2, n2), _mm512_shuffle_epi8(t3, n3)),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            store_lanes(&transpose_16x16x4(&out), 8, output);
+        }
+    }
+
+    /// CT packed promote:
+    /// 64 × Block32 -> 64 × Block128, the 16-element
+    /// kernel in each 128-bit lane.
+    ///
+    /// # Safety
+    /// `input` must be readable for 64 `u32`,
+    /// `output` writable for 64 `u128`.
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_32_to_128x4(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f and avx512bw;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm512_loadu_si512(input.cast());
+            let raw1 = _mm512_loadu_si512(input.add(64).cast());
+            let raw2 = _mm512_loadu_si512(input.add(128).cast());
+            let raw3 = _mm512_loadu_si512(input.add(192).cast());
+
+            let by_byte = transmute::<[[u8; 16]; 4], __m512i>(
+                [[0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]; 4],
+            );
+            let s0 = _mm512_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm512_shuffle_epi8(raw1, by_byte);
+            let s2 = _mm512_shuffle_epi8(raw2, by_byte);
+            let s3 = _mm512_shuffle_epi8(raw3, by_byte);
+
+            let a01 = _mm512_unpacklo_epi32(s0, s1);
+            let a23 = _mm512_unpackhi_epi32(s0, s1);
+            let b01 = _mm512_unpacklo_epi32(s2, s3);
+            let b23 = _mm512_unpackhi_epi32(s2, s3);
+
+            let byte0 = _mm512_unpacklo_epi64(a01, b01);
+            let byte1 = _mm512_unpackhi_epi64(a01, b01);
+            let byte2 = _mm512_unpacklo_epi64(a23, b23);
+            let byte3 = _mm512_unpackhi_epi64(a23, b23);
+
+            let mask_0f: __m512i = transmute([0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128; 4]);
+            let n0 = _mm512_and_si512(byte0, mask_0f);
+            let n1 = _mm512_and_si512(_mm512_srli_epi16::<4>(byte0), mask_0f);
+            let n2 = _mm512_and_si512(byte1, mask_0f);
+            let n3 = _mm512_and_si512(_mm512_srli_epi16::<4>(byte1), mask_0f);
+            let n4 = _mm512_and_si512(byte2, mask_0f);
+            let n5 = _mm512_and_si512(_mm512_srli_epi16::<4>(byte2), mask_0f);
+            let n6 = _mm512_and_si512(byte3, mask_0f);
+            let n7 = _mm512_and_si512(_mm512_srli_epi16::<4>(byte3), mask_0f);
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m512i = transmute([constants::NIBBLE_PROMOTE_32_0_TO_128[$j]; 4]);
+                    let t1: __m512i = transmute([constants::NIBBLE_PROMOTE_32_1_TO_128[$j]; 4]);
+                    let t2: __m512i = transmute([constants::NIBBLE_PROMOTE_32_2_TO_128[$j]; 4]);
+                    let t3: __m512i = transmute([constants::NIBBLE_PROMOTE_32_3_TO_128[$j]; 4]);
+                    let t4: __m512i = transmute([constants::NIBBLE_PROMOTE_32_4_TO_128[$j]; 4]);
+                    let t5: __m512i = transmute([constants::NIBBLE_PROMOTE_32_5_TO_128[$j]; 4]);
+                    let t6: __m512i = transmute([constants::NIBBLE_PROMOTE_32_6_TO_128[$j]; 4]);
+                    let t7: __m512i = transmute([constants::NIBBLE_PROMOTE_32_7_TO_128[$j]; 4]);
+
+                    _mm512_xor_si512(
+                        _mm512_xor_si512(
+                            _mm512_xor_si512(
+                                _mm512_shuffle_epi8(t0, n0),
+                                _mm512_shuffle_epi8(t1, n1),
+                            ),
+                            _mm512_xor_si512(
+                                _mm512_shuffle_epi8(t2, n2),
+                                _mm512_shuffle_epi8(t3, n3),
+                            ),
+                        ),
+                        _mm512_xor_si512(
+                            _mm512_xor_si512(
+                                _mm512_shuffle_epi8(t4, n4),
+                                _mm512_shuffle_epi8(t5, n5),
+                            ),
+                            _mm512_xor_si512(
+                                _mm512_shuffle_epi8(t6, n6),
+                                _mm512_shuffle_epi8(t7, n7),
+                            ),
+                        ),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            store_lanes(&transpose_16x16x4(&out), 4, output);
+        }
+    }
+
+    /// CT packed promote:
+    /// 64 × Block64 -> 64 × Block128, the 16-element
+    /// kernel in each 128-bit lane.
+    ///
+    /// # Safety
+    /// `input` must be readable for 64 `u64`,
+    /// `output` writable for 64 `u128`.
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    #[inline(always)]
+    pub unsafe fn promote_batch_64_to_128x4(input: *const u8, output: *mut u128) {
+        // SAFETY:
+        // cfg(avx512) builds enable avx512f and avx512bw;
+        // the caller upholds the pointer contract.
+        unsafe {
+            let raw0 = _mm512_loadu_si512(input.cast());
+            let raw1 = _mm512_loadu_si512(input.add(64).cast());
+            let raw2 = _mm512_loadu_si512(input.add(128).cast());
+            let raw3 = _mm512_loadu_si512(input.add(192).cast());
+            let raw4 = _mm512_loadu_si512(input.add(256).cast());
+            let raw5 = _mm512_loadu_si512(input.add(320).cast());
+            let raw6 = _mm512_loadu_si512(input.add(384).cast());
+            let raw7 = _mm512_loadu_si512(input.add(448).cast());
+
+            let by_byte = transmute::<[[u8; 16]; 4], __m512i>(
+                [[0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]; 4],
+            );
+            let s0 = _mm512_shuffle_epi8(raw0, by_byte);
+            let s1 = _mm512_shuffle_epi8(raw1, by_byte);
+            let s2 = _mm512_shuffle_epi8(raw2, by_byte);
+            let s3 = _mm512_shuffle_epi8(raw3, by_byte);
+            let s4 = _mm512_shuffle_epi8(raw4, by_byte);
+            let s5 = _mm512_shuffle_epi8(raw5, by_byte);
+            let s6 = _mm512_shuffle_epi8(raw6, by_byte);
+            let s7 = _mm512_shuffle_epi8(raw7, by_byte);
+
+            let a03 = _mm512_unpacklo_epi16(s0, s1);
+            let a47 = _mm512_unpackhi_epi16(s0, s1);
+            let b03 = _mm512_unpacklo_epi16(s2, s3);
+            let b47 = _mm512_unpackhi_epi16(s2, s3);
+            let c03 = _mm512_unpacklo_epi16(s4, s5);
+            let c47 = _mm512_unpackhi_epi16(s4, s5);
+            let d03 = _mm512_unpacklo_epi16(s6, s7);
+            let d47 = _mm512_unpackhi_epi16(s6, s7);
+
+            let ab01 = _mm512_unpacklo_epi32(a03, b03);
+            let ab23 = _mm512_unpackhi_epi32(a03, b03);
+            let ab45 = _mm512_unpacklo_epi32(a47, b47);
+            let ab67 = _mm512_unpackhi_epi32(a47, b47);
+            let cd01 = _mm512_unpacklo_epi32(c03, d03);
+            let cd23 = _mm512_unpackhi_epi32(c03, d03);
+            let cd45 = _mm512_unpacklo_epi32(c47, d47);
+            let cd67 = _mm512_unpackhi_epi32(c47, d47);
+
+            let byte0 = _mm512_unpacklo_epi64(ab01, cd01);
+            let byte1 = _mm512_unpackhi_epi64(ab01, cd01);
+            let byte2 = _mm512_unpacklo_epi64(ab23, cd23);
+            let byte3 = _mm512_unpackhi_epi64(ab23, cd23);
+            let byte4 = _mm512_unpacklo_epi64(ab45, cd45);
+            let byte5 = _mm512_unpackhi_epi64(ab45, cd45);
+            let byte6 = _mm512_unpacklo_epi64(ab67, cd67);
+            let byte7 = _mm512_unpackhi_epi64(ab67, cd67);
+
+            let mask_0f: __m512i = transmute([0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_u128; 4]);
+            let nib = [
+                _mm512_and_si512(byte0, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte0), mask_0f),
+                _mm512_and_si512(byte1, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte1), mask_0f),
+                _mm512_and_si512(byte2, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte2), mask_0f),
+                _mm512_and_si512(byte3, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte3), mask_0f),
+                _mm512_and_si512(byte4, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte4), mask_0f),
+                _mm512_and_si512(byte5, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte5), mask_0f),
+                _mm512_and_si512(byte6, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte6), mask_0f),
+                _mm512_and_si512(byte7, mask_0f),
+                _mm512_and_si512(_mm512_srli_epi16::<4>(byte7), mask_0f),
+            ];
+
+            macro_rules! lookup {
+                ($j:expr) => {{
+                    let t0: __m512i = transmute([constants::NIBBLE_PROMOTE_64_0_TO_128[$j]; 4]);
+                    let t1: __m512i = transmute([constants::NIBBLE_PROMOTE_64_1_TO_128[$j]; 4]);
+                    let t2: __m512i = transmute([constants::NIBBLE_PROMOTE_64_2_TO_128[$j]; 4]);
+                    let t3: __m512i = transmute([constants::NIBBLE_PROMOTE_64_3_TO_128[$j]; 4]);
+                    let t4: __m512i = transmute([constants::NIBBLE_PROMOTE_64_4_TO_128[$j]; 4]);
+                    let t5: __m512i = transmute([constants::NIBBLE_PROMOTE_64_5_TO_128[$j]; 4]);
+                    let t6: __m512i = transmute([constants::NIBBLE_PROMOTE_64_6_TO_128[$j]; 4]);
+                    let t7: __m512i = transmute([constants::NIBBLE_PROMOTE_64_7_TO_128[$j]; 4]);
+                    let t8: __m512i = transmute([constants::NIBBLE_PROMOTE_64_8_TO_128[$j]; 4]);
+                    let t9: __m512i = transmute([constants::NIBBLE_PROMOTE_64_9_TO_128[$j]; 4]);
+                    let t10: __m512i = transmute([constants::NIBBLE_PROMOTE_64_10_TO_128[$j]; 4]);
+                    let t11: __m512i = transmute([constants::NIBBLE_PROMOTE_64_11_TO_128[$j]; 4]);
+                    let t12: __m512i = transmute([constants::NIBBLE_PROMOTE_64_12_TO_128[$j]; 4]);
+                    let t13: __m512i = transmute([constants::NIBBLE_PROMOTE_64_13_TO_128[$j]; 4]);
+                    let t14: __m512i = transmute([constants::NIBBLE_PROMOTE_64_14_TO_128[$j]; 4]);
+                    let t15: __m512i = transmute([constants::NIBBLE_PROMOTE_64_15_TO_128[$j]; 4]);
+
+                    let l0 = _mm512_shuffle_epi8(t0, nib[0]);
+                    let l1 = _mm512_shuffle_epi8(t1, nib[1]);
+                    let l2 = _mm512_shuffle_epi8(t2, nib[2]);
+                    let l3 = _mm512_shuffle_epi8(t3, nib[3]);
+                    let l4 = _mm512_shuffle_epi8(t4, nib[4]);
+                    let l5 = _mm512_shuffle_epi8(t5, nib[5]);
+                    let l6 = _mm512_shuffle_epi8(t6, nib[6]);
+                    let l7 = _mm512_shuffle_epi8(t7, nib[7]);
+                    let l8 = _mm512_shuffle_epi8(t8, nib[8]);
+                    let l9 = _mm512_shuffle_epi8(t9, nib[9]);
+                    let l10 = _mm512_shuffle_epi8(t10, nib[10]);
+                    let l11 = _mm512_shuffle_epi8(t11, nib[11]);
+                    let l12 = _mm512_shuffle_epi8(t12, nib[12]);
+                    let l13 = _mm512_shuffle_epi8(t13, nib[13]);
+                    let l14 = _mm512_shuffle_epi8(t14, nib[14]);
+                    let l15 = _mm512_shuffle_epi8(t15, nib[15]);
+
+                    _mm512_xor_si512(
+                        _mm512_xor_si512(
+                            _mm512_xor_si512(_mm512_xor_si512(l0, l1), _mm512_xor_si512(l2, l3)),
+                            _mm512_xor_si512(_mm512_xor_si512(l4, l5), _mm512_xor_si512(l6, l7)),
+                        ),
+                        _mm512_xor_si512(
+                            _mm512_xor_si512(_mm512_xor_si512(l8, l9), _mm512_xor_si512(l10, l11)),
+                            _mm512_xor_si512(
+                                _mm512_xor_si512(l12, l13),
+                                _mm512_xor_si512(l14, l15),
+                            ),
+                        ),
+                    )
+                }};
+            }
+
+            let out = [
+                lookup!(0),
+                lookup!(1),
+                lookup!(2),
+                lookup!(3),
+                lookup!(4),
+                lookup!(5),
+                lookup!(6),
+                lookup!(7),
+                lookup!(8),
+                lookup!(9),
+                lookup!(10),
+                lookup!(11),
+                lookup!(12),
+                lookup!(13),
+                lookup!(14),
+                lookup!(15),
+            ];
+
+            store_lanes(&transpose_16x16x4(&out), 2, output);
+        }
+    }
+
+    /// Stores lane `l` of `elems[i]` at element
+    /// `4 * per * (i / per) + i % per + per * l` of `output`:
+    /// a 128-bit lane of the input holds `per` elements.
+    ///
+    /// # Safety
+    /// `per` is 16, 8, 4 or 2 and
+    /// `output` writable for 64 `u128`.
+    #[cfg(all(avx512, not(feature = "table-math")))]
+    #[inline(always)]
+    unsafe fn store_lanes(elems: &[__m512i; 16], per: usize, output: *mut u128) {
+        for (i, elem) in elems.iter().enumerate() {
+            let at = 4 * per * (i / per) + i % per;
+
+            // SAFETY:
+            // [__m128i; 4] and __m512i are 64 bytes, every pattern valid;
+            // at + per * l <= 63, inside the caller's 64 elements.
+            unsafe {
+                let lanes: [__m128i; 4] = transmute(*elem);
+                for (l, lane) in lanes.iter().enumerate() {
+                    _mm_storeu_si128(output.add(at + per * l).cast(), *lane);
+                }
+            }
+        }
+    }
+}
+
 // ==================================
 // BLOCK 128 TESTS
 // ==================================
@@ -1250,6 +2264,8 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
     use proptest::prelude::*;
     use rand::{RngExt, rng};
 

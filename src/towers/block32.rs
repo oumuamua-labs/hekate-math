@@ -15,8 +15,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! GF(2^32) as `Block16[X] / (X^2 + X + τ)`, its flat basis
-//! modulo x^32 + x^7 + x^3 + x^2 + 1, and the aarch64 NEON kernels.
+//! GF(2^32) as `Block16[X] / (X^2 + X + τ)`, its flat basis modulo
+//! x^32 + x^7 + x^3 + x^2 + 1, and the aarch64 and x86_64 kernels.
 
 use crate::algebra::impl_binary_field_extras;
 use crate::hardware::lanes_from_bits;
@@ -334,12 +334,12 @@ impl Mul for PackedBlock32 {
     fn mul(self, rhs: Self) -> Self {
         let mut res = [Block32::ZERO; PACKED_WIDTH_32];
         for ((out, l), r) in res.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
-            #[cfg(all(pmull, feature = "table-math"))]
+            #[cfg(all(clmul, feature = "table-math"))]
             {
                 *out = mul_iso_32(*l, *r);
             }
 
-            #[cfg(not(all(pmull, feature = "table-math")))]
+            #[cfg(not(all(clmul, feature = "table-math")))]
             {
                 *out = *l * *r;
             }
@@ -445,7 +445,12 @@ impl HardwareField for Block32 {
             Flat::from_raw(neon::mul_flat_32(lhs, rhs))
         }
 
-        #[cfg(not(pmull))]
+        #[cfg(pclmul)]
+        {
+            Flat::from_raw(x86::mul_flat_32(lhs, rhs))
+        }
+
+        #[cfg(not(clmul))]
         {
             let a_tower = Self::from_hardware(Flat::from_raw(lhs));
             let b_tower = Self::from_hardware(Flat::from_raw(rhs));
@@ -464,7 +469,12 @@ impl HardwareField for Block32 {
             PackedFlat::from_raw(neon::mul_flat_packed_32(lhs, rhs))
         }
 
-        #[cfg(not(pmull))]
+        #[cfg(pclmul)]
+        {
+            PackedFlat::from_raw(x86::mul_flat_packed_32(lhs, rhs))
+        }
+
+        #[cfg(not(clmul))]
         {
             let mut l = [Self::ZERO; <Self as PackableField>::WIDTH];
             let mut r = [Self::ZERO; <Self as PackableField>::WIDTH];
@@ -558,14 +568,19 @@ impl_binary_field_extras!(Block32, map_ct_32, TRACE_MASK_32, SOLVE_QUADRATIC_BAS
 // UTILS
 // ===========================================
 
-/// Returns `a * b` through the flat basis, φ⁻¹(φ(a) · φ(b)), with
-/// the PMULL kernel; aarch64 with the `aes` target feature only.
-#[cfg(pmull)]
+/// Returns `a * b` through the flat basis, φ⁻¹(φ(a) · φ(b)). Built
+/// with `aes` on aarch64, with `pclmulqdq` and `sse4.1` on x86_64.
+#[cfg(clmul)]
 #[inline(always)]
 pub fn mul_iso_32(a: Block32, b: Block32) -> Block32 {
     let a_flat = a.to_hardware();
     let b_flat = b.to_hardware();
+
+    #[cfg(pmull)]
     let c_flat = Flat::from_raw(neon::mul_flat_32(a_flat.into_raw(), b_flat.into_raw()));
+
+    #[cfg(pclmul)]
+    let c_flat = Flat::from_raw(x86::mul_flat_32(a_flat.into_raw(), b_flat.into_raw()));
 
     c_flat.to_tower()
 }
@@ -695,6 +710,85 @@ mod neon {
             res ^= carry_val as u32;
 
             Block32(res)
+        }
+    }
+}
+
+#[cfg(pclmul)]
+mod x86 {
+    use super::*;
+    use core::arch::x86_64::*;
+    use core::mem::transmute;
+
+    const _: () = assert!(constants::POLY_32 == 0x8d, "verus twins hardcode R = 0x8d");
+
+    #[inline(always)]
+    pub fn mul_flat_packed_32(lhs: PackedBlock32, rhs: PackedBlock32) -> PackedBlock32 {
+        // SAFETY:
+        // cfg(pclmul) builds enable pclmulqdq and sse4.1;
+        // [Block32; 4], u128 and __m128i are 16 bytes, every pattern valid.
+        unsafe {
+            let a: __m128i = transmute(lhs.0);
+            let b: __m128i = transmute(rhs.0);
+
+            let even: __m128i = transmute(0x0000_0000_ffff_ffff_0000_0000_ffff_ffff_u128);
+
+            let ae = _mm_and_si128(a, even);
+            let be = _mm_and_si128(b, even);
+            let ao = _mm_xor_si128(a, ae);
+            let bo = _mm_xor_si128(b, be);
+
+            let u = _mm_xor_si128(
+                _mm_clmulepi64_si128::<0x00>(ae, be),
+                _mm_clmulepi64_si128::<0x00>(ao, bo),
+            );
+            let v = _mm_xor_si128(
+                _mm_clmulepi64_si128::<0x11>(ae, be),
+                _mm_clmulepi64_si128::<0x11>(ao, bo),
+            );
+
+            let l = _mm_castps_si128(_mm_shuffle_ps::<0x88>(
+                _mm_castsi128_ps(u),
+                _mm_castsi128_ps(v),
+            ));
+            let h = _mm_castps_si128(_mm_shuffle_ps::<0xdd>(
+                _mm_castsi128_ps(u),
+                _mm_castsi128_ps(v),
+            ));
+
+            let c = _mm_xor_si128(
+                _mm_xor_si128(_mm_srli_epi32::<30>(h), _mm_srli_epi32::<29>(h)),
+                _mm_srli_epi32::<25>(h),
+            );
+            let t = _mm_xor_si128(h, c);
+            let r = _mm_xor_si128(
+                _mm_xor_si128(t, _mm_slli_epi32::<2>(t)),
+                _mm_xor_si128(_mm_slli_epi32::<3>(t), _mm_slli_epi32::<7>(t)),
+            );
+
+            let res = _mm_xor_si128(l, r);
+
+            PackedBlock32(transmute::<__m128i, [Block32; 4]>(res))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_flat_32(a: Block32, b: Block32) -> Block32 {
+        // SAFETY:
+        // cfg(pclmul) builds enable pclmulqdq and sse4.1.
+        unsafe {
+            let rv = _mm_cvtsi32_si128(constants::POLY_32 as i32);
+
+            let prod = _mm_clmulepi64_si128::<0x00>(
+                _mm_cvtsi32_si128(a.0 as i32),
+                _mm_cvtsi32_si128(b.0 as i32),
+            );
+            let h_red = _mm_clmulepi64_si128::<0x00>(_mm_srli_epi64::<32>(prod), rv);
+            let c_red = _mm_clmulepi64_si128::<0x00>(_mm_srli_epi64::<32>(h_red), rv);
+
+            let res = _mm_xor_si128(_mm_xor_si128(prod, h_red), c_red);
+
+            Block32(_mm_cvtsi128_si32(res) as u32)
         }
     }
 }

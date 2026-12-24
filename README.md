@@ -10,8 +10,8 @@
 Hardware-accelerated binary tower fields for zero-knowledge proof systems, with machine-checked Verus proofs.
 
 `hekate-math` runs the tower to 𝔽(2^256) for Sumcheck, GKR-based provers, and Binius
-protocols. A basis isomorphism maps tower elements onto PMULL, the ARMv8 NEON carry-less
-multiply; x86_64 takes the software path, with PCLMULQDQ on the roadmap.
+protocols. A basis isomorphism maps tower elements onto the CPU's carry-less multiply:
+PMULL on aarch64, PCLMULQDQ on x86_64, VPCLMULQDQ under AVX-512.
 
 `no-std` compatible. Default execution paths are constant-time (unproved) against side-channel
 attacks. The type system separates canonical (tower) from polynomial (flat/hardware) representations.
@@ -36,35 +36,49 @@ USE AT YOUR OWN RISK!
 > Tower rows are slower under the default constant-time build;
 > flat/hardware rows are identical. Private witness data: use the default.
 
-Benchmarks executed on *Apple M3 Max*.
+Benchmarks executed on three machines. [Hardware Support](#hardware-support) has the
+build line of each kernel set. Fields are GF(2^128) unless the row names another.
+
+| Column | Machine                                                                          | Kernel set |
+|:-------|:---------------------------------------------------------------------------------|:-----------|
+| M3 Max | Apple M3 Max laptop, 12 performance and 4 efficiency cores                       | PMULL      |
+| Xeon   | Intel Xeon Platinum 8488C (Sapphire Rapids), AWS c7i.2xlarge, 8 vCPUs on 4 cores | AVX-512    |
+| EPYC   | AMD EPYC 9R14 (Zen 4), AWS c7a.2xlarge, 8 vCPUs on 8 cores                       | AVX-512    |
 
 ### Micro-Benchmarks (Block128)
 
-| Operation                | Basis             | Latency  | Implementation                      |
-|:-------------------------|:------------------|:---------|:------------------------------------|
-| **Multiplication**       | Polynomial (Flat) | 0.90 ns  | `PMULL` (Pipelined)                 |
-| **Multiplication**       | Tower (Canonical) | 16.6 ns  | Basis isomorphism + `PMULL`         |
-| **Addition**             | Any               | 1.15 ns  | Vectorized XOR                      |
-| **Inversion** (Single)   | Tower             | 106.2 ns | Itoh-Tsujii / Fermat Little Theorem |
-| **Inversion** (Batch)    | Tower             | 15.6 ns  | Montgomery's Trick (SIMD)           |
-| **Basis Conv** (Default) | Tower <-> Flat    | 40.2 ns  | Bit-Slicing (Constant-Time)         |
-| **Basis Conv** (Fast)    | Tower <-> Flat    | 3.68 ns  | Look-Up Table (Variable-Time)       |
-
-*Flat multiplication is ~18× faster than the canonical path.*
+| Operation                       | M3 Max   | Xeon    | EPYC    |
+|:--------------------------------|:---------|:--------|:--------|
+| Flat multiply                   | 0.90 ns  | 1.57 ns | 2.71 ns |
+| Tower multiply                  | 16.6 ns  | 13.7 ns | 17.5 ns |
+| Inversion, single               | 106.2 ns | 137 ns  | 150 ns  |
+| Inversion, batch, per element   | 15.6 ns  | 12.5 ns | 13.0 ns |
+| Basis conversion, constant-time | 40.2 ns  | 52.1 ns | 38.4 ns |
+| Basis conversion, tables        | 3.68 ns  | 4.13 ns | 5.29 ns |
 
 ### Polynomial Arithmetic (Poly ALU)
 
-Efficiency of polynomial operations in 𝔽(2^128).
+| Operation                                              | M3 Max   | Xeon    | EPYC    |
+|:-------------------------------------------------------|:---------|:--------|:--------|
+| Dense evaluation, tower, 2^20 coefficients             | 23.7 ms  | 31.3 ms | 33.4 ms |
+| Dense evaluation, flat, 2^20 coefficients              | 8.37 ms  | 5.17 ms | 5.36 ms |
+| Batch evaluation, 256 × 16384                          | 4.44 ms  | 2.38 ms | 3.80 ms |
+| Additive FFT, GF(2^16), 2^16 points                    | 483.7 µs | 596 µs  | 823 µs  |
+| Additive FFT, GF(2^16), 2^16 × 8 lanes, multi-threaded | 260.5 µs | 527 µs  | 231 µs  |
+| Interpolation MSM, 65536 points                        | 106.5 µs | 103 µs  | 178 µs  |
+| MLE evaluation, 20 variables                           | 1.00 ms  | 1.75 ms | 2.85 ms |
 
-| Operation                 | Scenario / Size | Time     | Throughput   |
-|:--------------------------|:----------------|:---------|:-------------|
-| **Dense Eval (Tower)**    | 2²⁰ coeffs      | 23.7 ms  | 675 MiB/s    |
-| **Dense Eval (Hardware)** | 2²⁰ coeffs      | 8.37 ms  | 1.87 GiB/s   |
-| **Batch Eval (SIMD)**     | 256 × 16384     | 4.44 ms  | 945 Melem/s  |
-| **Additive FFT (scalar)** | 2¹⁶ · Block16   | 483.7 µs | 136 Melem/s  |
-| **Additive FFT (packed)** | 2¹⁶ · ×8 lanes  | 260.5 µs | 2.01 Gelem/s |
-| **Interpolate MSM**       | 65536 points    | 106.5 µs | 616 Melem/s  |
-| **MLE Evaluation**        | 20 variables    | 1.00 ms  | 1.04 Gelem/s |
+### x86_64 Builds
+
+The table below compares three builds on the Xeon. A build without target
+features takes the software path.
+
+| Operation                     | No target features | PCLMULQDQ set | AVX-512 set |
+|:------------------------------|:-------------------|:--------------|:------------|
+| Flat multiply                 | 118 ns             | 1.59 ns       | 1.57 ns     |
+| Flat multiply, GF(2^256)      | 437 ns             | 6.67 ns       | 4.38 ns     |
+| Batch evaluation, 256 × 16384 | 549 ms             | 7.06 ms       | 2.38 ms     |
+| MLE evaluation, 20 variables  | 131 ms             | 1.97 ms       | 1.75 ms     |
 
 Reproduce with `cargo bench --features table-math`, or `cargo bench` for the default.
 
@@ -195,8 +209,8 @@ fn example_fft() {
 tower is rooted at 𝔽(2^8) (AES field), not 𝔽₂: `Bit` is an embedded subfield,
 making this a hybrid tower.
 
-| Height | Field     | Implementation | Extension Constant (β)                        |
-|:-------|:----------|:---------------|:----------------------------------------------|
+| Height | Field    | Implementation | Extension Constant (β)                        |
+|:-------|:---------|:---------------|:----------------------------------------------|
 | 0      | 𝔽₂       | `Bit`          | N/A                                           |
 | 3      | 𝔽(2^8)   | `Block8`       | *Base field* (AES poly)                       |
 | 4      | 𝔽(2^16)  | `Block16`      | 0x20 ∈ Block8                                 |
@@ -209,8 +223,8 @@ making this a hybrid tower.
 
 φ: 𝔽(Tower) ↔ 𝔽(Hardware). Canonical values stay in `F`, hardware values in
 `Flat<F>`. The two are distinct types; mixing them is a compile error.
-Recursion is cheap in the first basis, CLMUL in the second. Change-of-basis
-matrices are constant-time bit-sliced by default, cached lookups under `table-math`.
+Change-of-basis matrices are constant-time bit-sliced by default, cached lookups
+under `table-math`.
 
 ## Security Model
 
@@ -225,36 +239,54 @@ Timing behaviour is a build-time choice. Pick per deployment.
 
 * **Basis Conversion**: By default, φ and φ⁻¹ are computed using constant-time bit-sliced matrix
   multiplication, independent of the input value.
-* **Hardware Arithmetic**: carry-less multiply (`PMULL`, `PCLMULQDQ`), constant-latency on current
-  microarchitectures. `Block64::mul` takes it in every build, `Block128::mul` under `table-math`.
+* **Hardware Arithmetic**: carry-less multiply (`PMULL`, `PCLMULQDQ`, `VPCLMULQDQ`) and `GF2P8MULB`,
+  constant-latency on current microarchitectures. Where the build has that multiply, `Block64::mul`
+  takes it, and `Block128::mul` does under `table-math`.
 * **Tower Arithmetic**: `table-math` replaces `Block8::mul`, `square` and `mul_tau` with lookup
   tables and a zero-operand branch.
 
 ## Formal Verification
 
 [`verus/`](verus/README.md) holds standalone [Verus](https://github.com/verus-lang/verus) proofs,
-outside the crate build: 3133 function verifications over 871 distinct functions in 18 units, 0 errors.
-Tower `mul` and `invert`, the NEON kernels, the constant-time conversions and batch promotes, and the
-additive FFT are proven against the GF(2^k) model, relative to two build-discharged axioms and the
-transcription seams registered in [`verus/TRUSTED_AXIOMS.md`](verus/TRUSTED_AXIOMS.md).
+outside the crate build: 2937 function verifications over 1467 distinct functions in 12 units, 0 errors.
+Tower `mul` and `invert`, the NEON, SSE and AVX-512 kernels, the constant-time conversions and batch
+promotes, and the additive FFT are proven against the GF(2^k) model, relative to two build-discharged
+axioms and the transcription seams registered in [`verus/TRUSTED_AXIOMS.md`](verus/TRUSTED_AXIOMS.md).
 
 ## Hardware Support
 
-| Architecture | Feature Requirement | Instructions Used                            | Status      |
-|:-------------|:--------------------|:---------------------------------------------|:------------|
-| **aarch64**  | `neon`, `aes`       | `pmull`/`pmull2`, `eor`, `ext`, `uzp`, `tbl` | Production  |
-| **x86_64**   | N/A                 | `xor`, `sw_mul`                              | Development |
+| Architecture | Feature Requirement                                               | Instructions Used                            |
+|:-------------|:------------------------------------------------------------------|:---------------------------------------------|
+| **aarch64**  | `neon`, `aes`                                                     | `pmull`/`pmull2`, `eor`, `ext`, `uzp`, `tbl` |
+| **x86_64**   | `pclmulqdq`, `sse4.1`                                             | `pclmulqdq`, `pxor`, `pshufb`, `punpck*`     |
+| **x86_64**   | those and `avx512f`, `avx512bw`, `avx512vl`, `vpclmulqdq`, `gfni` | `vpclmulqdq`, `gf2p8mulb`, `vpshufb`         |
+| any other    | none                                                              | `xor`, software multiply                     |
 
-PMULL sits behind the `aes` target feature, off by default on
-`aarch64-unknown-linux-gnu`. Without it the flat kernels take the
-software path (constant-time under default features): same results,
-lower throughput.
+The build picks the kernels from its target features: no cargo feature
+and no runtime dispatch. PMULL sits behind the `aes` target feature, off
+by default on `aarch64-unknown-linux-gnu`. Without the features of a
+row, the multiplies that need them take the software path (constant-time
+under default features): same results, lower throughput.
 
 ```bash
+# aarch64 Linux
 RUSTFLAGS="-C target-feature=+aes" cargo build --release
+# x86_64, PCLMULQDQ
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" cargo build --release
+# x86_64, AVX-512 with VPCLMULQDQ and GFNI
+RUSTFLAGS="-C target-cpu=icelake-server" cargo build --release
 ```
 
-*Note: Native AVX2/PCLMULQDQ implementation for x86_64 is on the roadmap.*
+`x86-64-v3` has no `pclmulqdq`. It gives the second row VEX encoding and
+256-bit XOR loops from LLVM, and a CPU without AVX2 builds that row with
+`-C target-feature=+pclmulqdq,+sse4.1`.
+
+A CPU that lacks a feature of the build faults on an illegal instruction
+or computes other values (LZCNT executes as BSR). Call
+`hekate_math::cpu_supported()` once at start and exit on `false`: it
+checks the build's target features on x86_64 outside SGX and on aarch64
+Linux and Android, and returns `true` on any other target, where it has
+no detection path.
 
 ## License
 

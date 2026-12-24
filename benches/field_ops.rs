@@ -68,7 +68,9 @@ where
 
     // Using explicit hardware multiply function
     group.bench_function(format!("{}/hardware_basis", name), |bencher| {
-        bencher.iter(|| a_hw * black_box(b_hw))
+        // By reference: a by-value black_box stores a u128 as two
+        // 8-byte halves, and x86 cannot forward them to a 16-byte load.
+        bencher.iter(|| a_hw * *black_box(&b_hw))
     });
 }
 
@@ -102,7 +104,8 @@ where
     // 2. Hardware Basis Squaring
     let a_hw = a.to_hardware();
     group.bench_function(format!("{}/hardware_basis", name), |bencher| {
-        bencher.iter(|| a_hw * black_box(a_hw))
+        // By reference, for the reason given in run_mul_bench.
+        bencher.iter(|| a_hw * *black_box(&a_hw))
     });
 }
 
