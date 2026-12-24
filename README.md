@@ -36,35 +36,49 @@ USE AT YOUR OWN RISK!
 > Tower rows are slower under the default constant-time build;
 > flat/hardware rows are identical. Private witness data: use the default.
 
-Benchmarks executed on *Apple M3 Max*.
+Benchmarks executed on three machines. [Hardware Support](#hardware-support) has the
+build line of each kernel set. Fields are GF(2^128) unless the row names another.
+
+| Column | Machine                                                                          | Kernel set |
+|:-------|:---------------------------------------------------------------------------------|:-----------|
+| M3 Max | Apple M3 Max laptop, 12 performance and 4 efficiency cores                       | PMULL      |
+| Xeon   | Intel Xeon Platinum 8488C (Sapphire Rapids), AWS c7i.2xlarge, 8 vCPUs on 4 cores | AVX-512    |
+| EPYC   | AMD EPYC 9R14 (Zen 4), AWS c7a.2xlarge, 8 vCPUs on 8 cores                       | AVX-512    |
 
 ### Micro-Benchmarks (Block128)
 
-| Operation                | Basis             | Latency  | Implementation                      |
-|:-------------------------|:------------------|:---------|:------------------------------------|
-| **Multiplication**       | Polynomial (Flat) | 0.90 ns  | `PMULL` (Pipelined)                 |
-| **Multiplication**       | Tower (Canonical) | 16.6 ns  | Basis isomorphism + `PMULL`         |
-| **Addition**             | Any               | 1.15 ns  | Vectorized XOR                      |
-| **Inversion** (Single)   | Tower             | 106.2 ns | Itoh-Tsujii / Fermat Little Theorem |
-| **Inversion** (Batch)    | Tower             | 15.6 ns  | Montgomery's Trick (SIMD)           |
-| **Basis Conv** (Default) | Tower <-> Flat    | 40.2 ns  | Bit-Slicing (Constant-Time)         |
-| **Basis Conv** (Fast)    | Tower <-> Flat    | 3.68 ns  | Look-Up Table (Variable-Time)       |
-
-*Flat multiplication is ~18× faster than the canonical path.*
+| Operation                       | M3 Max   | Xeon    | EPYC    |
+|:--------------------------------|:---------|:--------|:--------|
+| Flat multiply                   | 0.90 ns  | 1.57 ns | 2.71 ns |
+| Tower multiply                  | 16.6 ns  | 13.7 ns | 17.5 ns |
+| Inversion, single               | 106.2 ns | 137 ns  | 150 ns  |
+| Inversion, batch, per element   | 15.6 ns  | 12.5 ns | 13.0 ns |
+| Basis conversion, constant-time | 40.2 ns  | 52.1 ns | 38.4 ns |
+| Basis conversion, tables        | 3.68 ns  | 4.13 ns | 5.29 ns |
 
 ### Polynomial Arithmetic (Poly ALU)
 
-Efficiency of polynomial operations in 𝔽(2^128).
+| Operation                                              | M3 Max   | Xeon    | EPYC    |
+|:-------------------------------------------------------|:---------|:--------|:--------|
+| Dense evaluation, tower, 2^20 coefficients             | 23.7 ms  | 31.3 ms | 33.4 ms |
+| Dense evaluation, flat, 2^20 coefficients              | 8.37 ms  | 5.17 ms | 5.36 ms |
+| Batch evaluation, 256 × 16384                          | 4.44 ms  | 2.38 ms | 3.80 ms |
+| Additive FFT, GF(2^16), 2^16 points                    | 483.7 µs | 596 µs  | 823 µs  |
+| Additive FFT, GF(2^16), 2^16 × 8 lanes, multi-threaded | 260.5 µs | 527 µs  | 231 µs  |
+| Interpolation MSM, 65536 points                        | 106.5 µs | 103 µs  | 178 µs  |
+| MLE evaluation, 20 variables                           | 1.00 ms  | 1.75 ms | 2.85 ms |
 
-| Operation                 | Scenario / Size | Time     | Throughput   |
-|:--------------------------|:----------------|:---------|:-------------|
-| **Dense Eval (Tower)**    | 2²⁰ coeffs      | 23.7 ms  | 675 MiB/s    |
-| **Dense Eval (Hardware)** | 2²⁰ coeffs      | 8.37 ms  | 1.87 GiB/s   |
-| **Batch Eval (SIMD)**     | 256 × 16384     | 4.44 ms  | 945 Melem/s  |
-| **Additive FFT (scalar)** | 2¹⁶ · Block16   | 483.7 µs | 136 Melem/s  |
-| **Additive FFT (packed)** | 2¹⁶ · ×8 lanes  | 260.5 µs | 2.01 Gelem/s |
-| **Interpolate MSM**       | 65536 points    | 106.5 µs | 616 Melem/s  |
-| **MLE Evaluation**        | 20 variables    | 1.00 ms  | 1.04 Gelem/s |
+### x86_64 Builds
+
+The table below compares three builds on the Xeon. A build without target
+features takes the software path.
+
+| Operation                     | No target features | PCLMULQDQ set | AVX-512 set |
+|:------------------------------|:-------------------|:--------------|:------------|
+| Flat multiply                 | 118 ns             | 1.59 ns       | 1.57 ns     |
+| Flat multiply, GF(2^256)      | 437 ns             | 6.67 ns       | 4.38 ns     |
+| Batch evaluation, 256 × 16384 | 549 ms             | 7.06 ms       | 2.38 ms     |
+| MLE evaluation, 20 variables  | 131 ms             | 1.97 ms       | 1.75 ms     |
 
 Reproduce with `cargo bench --features table-math`, or `cargo bench` for the default.
 
