@@ -72,6 +72,12 @@ jobs:
       RUSTFLAGS: ${{ matrix.rustflags }}
       SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
       SDE_SHA512: 9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43
+
+      # Pin aborts the run when the program's mmap address hint overlaps
+      # Pin's own memory, and glibc's malloc passes a hint for a new thread
+      # arena. The range asks Pin to allocate away from the program, and
+      # FIXED_ONLY limits the abort to requests at fixed addresses.
+      SDE_FLAGS: "-pin-memory-range 0x100000000000:0x180000000000 -assert-on-memory-conflict FIXED_ONLY"
     steps:
       - uses: actions/checkout@v5
 
@@ -97,7 +103,12 @@ jobs:
           tar -xJf "$HOME/sde-kit/sde.tar.xz" --strip-components=1 -C "$HOME/sde"
           sudo sysctl -w kernel.yama.ptrace_scope=0
           echo "CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$HOME/sde/sde64 -${{ matrix.emulate }} --" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$HOME/sde/sde64 $SDE_FLAGS -${{ matrix.emulate }} --" >> "$GITHUB_ENV"
+
+          # The lane's verdict is the exit status sde64 returns for the program.
+          status=0
+          "$HOME/sde/sde64" $SDE_FLAGS -${{ matrix.emulate }} -- /bin/sh -c 'exit 7' || status=$?
+          [ "$status" -eq 7 ] || { echo "sde64 returned $status for a program that exits 7"; exit 1; }
 
       - name: Runner CPU has the lane's features
         if: startsWith(matrix.lane, 'pclmul')
@@ -140,7 +151,7 @@ jobs:
       - name: cpu_supported() rejects an older CPU
         if: matrix.older
         run: |
-          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 -${{ matrix.older }} --" \
+          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 $SDE_FLAGS -${{ matrix.older }} --" \
             cargo test ${{ matrix.features }} --release --lib -- --ignored --exact cpu::tests::older_cpu_rejected) \
             || { echo "$out"; exit 1; }
           echo "$out"
@@ -149,11 +160,23 @@ jobs:
       - name: cpu_supported() rows match std on the newest CPU
         if: matrix.newest
         run: |
-          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 -${{ matrix.newest }} --" \
+          out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 $SDE_FLAGS -${{ matrix.newest }} --" \
             cargo test ${{ matrix.features }} --release --lib -- --exact cpu::cpuid::tests::rows_match_std) \
             || { echo "$out"; exit 1; }
           echo "$out"
           grep -q 'test result: ok. 1 passed' <<< "$out"
+
+      - name: Emulator logs
+        if: (failure() || cancelled()) && matrix.emulate
+        run: |
+          shopt -s nullglob
+          logs=(pinos.log* pin-log.txt* pin-tool-log.txt*)
+          [ ${#logs[@]} -gt 0 ] || echo "no emulator log in $PWD"
+          for f in "${logs[@]}"; do
+            echo "::group::$f"
+            tail -n 200 "$f"
+            echo "::endgroup::"
+          done
 
       - name: Install cargo-audit and cargo-deny
         if: matrix.lane == 'pmull'
