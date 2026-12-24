@@ -96,6 +96,7 @@ jobs:
       # and proc macros, and run target code under Intel SDE.
       - name: Install Intel SDE
         if: matrix.emulate
+        timeout-minutes: 10
         run: |
           mkdir -p "$HOME/sde-kit" "$HOME/sde"
           [ -f "$HOME/sde-kit/sde.tar.xz" ] || curl -fsSL -o "$HOME/sde-kit/sde.tar.xz" "$SDE_URL"
@@ -145,11 +146,13 @@ jobs:
       # other lanes run them; mul_16_sampled_rows samples three here.
       - name: Run Tests under the emulator
         if: matrix.emulate
+        timeout-minutes: 45
         run: cargo test ${{ matrix.features }} --release -- --skip 16_exhaustive
 
       # libtest exits 0 when a filter matches no test; each step needs one pass.
       - name: cpu_supported() rejects an older CPU
         if: matrix.older
+        timeout-minutes: 10
         run: |
           out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 $SDE_FLAGS -${{ matrix.older }} --" \
             cargo test ${{ matrix.features }} --release --lib -- --ignored --exact cpu::tests::older_cpu_rejected) \
@@ -159,6 +162,7 @@ jobs:
 
       - name: cpu_supported() rows match std on the newest CPU
         if: matrix.newest
+        timeout-minutes: 10
         run: |
           out=$(CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$HOME/sde/sde64 $SDE_FLAGS -${{ matrix.newest }} --" \
             cargo test ${{ matrix.features }} --release --lib -- --exact cpu::cpuid::tests::rows_match_std) \
